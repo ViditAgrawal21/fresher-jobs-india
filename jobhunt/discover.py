@@ -48,13 +48,46 @@ EXTRA_LEVER = {"spotify": "Spotify", "binance": "Binance", "paytm": "Paytm", "he
 # Probed 27 Nov 2026: boards with India or remote software openings (remote ones are kept only if
 # they're open to India; see locations.py).
 EXTRA_ASHBY: dict[str, str] = {
-    "notion": "Notion", "spotdraft": "SpotDraft", "cursor": "Cursor", "replit": "Replit", "fireworks": "Fireworks AI",
+    "notion": "Notion", "spotdraft": "SpotDraft", "replit": "Replit", "fireworks": "Fireworks AI",
     "writer": "Writer", "vanta": "Vanta", "perplexity": "Perplexity", "workos": "WorkOS", "coder": "Coder",
     "n8n": "n8n", "resend": "Resend", "linear": "Linear", "langchain": "LangChain", "railway": "Railway",
     "airbyte": "Airbyte", "pinecone": "Pinecone", "posthog": "PostHog", "infisical": "Infisical", "zapier": "Zapier",
     "knock": "Knock", "weaviate": "Weaviate", "neon": "Neon", "doppler": "Doppler", "inngest": "Inngest",
 }
 EXTRA_SMARTRECRUITERS = {"Freshworks": "Freshworks", "Continental": "Continental", "aristanetworks": "Arista Networks"}
+
+# Added 2 Dec 2026: each company's own board, checked live on its ATS API, with backend / full-stack /
+# AI / platform engineering openings in Pune, Mumbai or Bengaluru, remote in India, or remote open to
+# India. Recruiters, staffing firms and job relays (Weekday, Jobgether, agencies) are left out on
+# purpose. Speechify is left out too: it lists the same role once per city (700+ copies).
+EXTRA_GREENHOUSE.update({
+    "canonical": "Canonical", "gleanwork": "Glean", "imc": "IMC Trading", "celonis": "Celonis", "adyen": "Adyen",
+    "startree": "StarTree", "togetherai": "Together AI", "digitalocean98": "DigitalOcean", "cloudflare": "Cloudflare",
+    "sonicwall": "SonicWall", "connectwise": "ConnectWise", "clearwater": "Clearwater Analytics",
+    "deepintent": "DeepIntent", "ethoslife": "Ethos", "superapp": "SuperApp", "conga": "Conga",
+    "doordashindia": "DoorDash", "merqube": "MerQube", "prodigal": "Prodigal",
+    "blenheimchalcotindia": "Blenheim Chalcot India", "modulrfinance": "Modulr", "apolloio": "Apollo.io",
+    "meltplan": "Meltplan", "addepar1": "Addepar", "supplyhouse": "SupplyHouse.com", "oportun": "Oportun",
+    "earnin": "EarnIn",
+})
+EXTRA_LEVER.update({
+    "nium": "Nium", "coupa": "Coupa", "levelai": "Level AI", "entrata": "Entrata", "neuron7": "Neuron7",
+    "zimperium": "Zimperium", "pditechnologies": "PDI Technologies", "portcast": "Portcast", "jumpcloud": "JumpCloud",
+    "KingfishGroup": "Kingfish Group", "revefi": "Revefi", "outcomesai": "OutcomesAI", "Sprinto": "Sprinto",
+    "everbridge": "Everbridge",
+})
+EXTRA_ASHBY.update({
+    "supabase": "Supabase", "ema": "Ema", "anyscale": "Anyscale", "kong": "Kong", "clickhouse": "ClickHouse",
+    "uipath": "UiPath", "apollo": "Apollo GraphQL", "bureau": "Bureau", "snowflake": "Snowflake", "bjakcareer": "Bjak",
+    "level-ai": "Level AI", "aiprise": "AiPrise", "outmarket": "Outmarket AI", "litmus": "Litmus",
+    "gen-digital": "Gen Digital", "Wisdom-AI": "Wisdom AI", "bolna": "Bolna AI", "parspec": "Parspec",
+    "broccoli": "Broccoli AI", "interview-kickstart": "Interview Kickstart", "granica": "Granica", "sardine": "Sardine",
+    "neuralconcept": "Neural Concept", "Meraki-Labs": "Meraki Labs", "credo.ai": "Credo AI", "coderabbit": "CodeRabbit",
+})
+EXTRA_SMARTRECRUITERS.update({
+    "PHONEPELIMITED": "PhonePe", "QADInc": "QAD", "unacademy": "Unacademy", "interviewbit": "Scaler",
+    "mirantis": "Mirantis", "grab": "Grab",
+})
 
 # Approximate total headcount (public estimates, 2025-26) so `discover --min-employees` can keep
 # established companies. Rough numbers: check LinkedIn before relying on one.
@@ -75,6 +108,10 @@ EMPLOYEES = {
     "Resend": 30, "Linear": 100, "LangChain": 150, "Railway": 50, "Airbyte": 200, "Pinecone": 150, "PostHog": 100,
     "Infisical": 40, "Zapier": 800, "Knock": 50, "Weaviate": 150, "Neon": 150, "Doppler": 50, "Inngest": 40,
     "Continental": 190000, "NICE": 8500, "TraceLink": 800, "Commvault": 3000, "Arista Networks": 4000,
+    "Canonical": 1200, "Cloudflare": 4000, "DigitalOcean": 1200, "Snowflake": 7000, "UiPath": 4000, "Celonis": 3000,
+    "Adyen": 4000, "Coupa": 3000, "ConnectWise": 3000, "Grab": 10000, "DoorDash": 20000, "PhonePe": 5000,
+    "Gen Digital": 3500, "Glean": 1000, "Kong": 600, "ClickHouse": 500, "Supabase": 150, "Together AI": 300,
+    "Anyscale": 300, "Apollo.io": 900, "Conga": 1500, "QAD": 2000,
 }
 
 

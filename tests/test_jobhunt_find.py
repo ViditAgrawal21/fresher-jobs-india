@@ -1,3 +1,4 @@
+import re
 import threading
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -99,6 +100,53 @@ def test_remote_boards_and_location_lines(tmp_path):
     ashby = sources.Ashby(c).fetch_company("acme", "Acme")
     assert ashby[0].location == "Remote · Remote · United States"
     assert not classify(ashby[0].location, "", CITIES).ok  # a US-only remote role
+
+
+
+def test_boards_are_fetched_in_parallel_and_one_dead_board_is_skipped():
+    c = client({
+        "https://boards-api.greenhouse.io/v1/boards/one/jobs": {"jobs": [
+            {"id": 1, "title": "Backend Engineer", "absolute_url": "https://x/1", "location": {"name": "Pune, India"},
+             "content": "Node", "first_published": "2026-11-25T10:00:00Z"}]},
+        "https://boards-api.greenhouse.io/v1/boards/two/jobs": {"jobs": [
+            {"id": 2, "title": "Software Engineer II", "absolute_url": "https://x/2", "location": {"name": "Remote - India"},
+             "content": "TS", "first_published": "2026-11-25T10:00:00Z"}]},
+    })
+
+    class Boards(sources.Greenhouse):
+        companies = {"one": "One", "two": "Two", "gone": "Gone"}
+
+    src = Boards(c)
+    got = src.fetch()
+    assert sorted(p.company for p in got) == ["One", "Two"]
+    assert src.failed == ["gone: HTTPStatusError"]
+
+
+def test_smartrecruiters_keeps_mid_senior_roles():
+    listing = {"totalFound": 2, "content": [
+        {"id": "1", "name": "Software Engineer, Backend (3-5 years)", "location": {"city": "Bengaluru"},
+         "experienceLevel": {"id": "mid_senior_level"}, "releasedDate": "2026-11-25T10:00:00.000Z"},
+        {"id": "2", "name": "Engineering Director", "location": {"city": "Bengaluru"},
+         "experienceLevel": {"id": "director"}, "releasedDate": "2026-11-25T10:00:00.000Z"}]}
+    detail = {"jobAd": {"sections": {"jobDescription": {"text": "Java, Kafka"}}}}
+
+    def handler(request):
+        path = request.url.path
+        return httpx.Response(200, json=detail if path.endswith("/postings/1") else listing)
+
+    c = httpx.Client(transport=httpx.MockTransport(handler))
+    got = sources.SmartRecruiters(c).fetch_company("PhonePe", "PhonePe")
+    assert [p.title for p in got] == ["Software Engineer, Backend (3-5 years)"]
+    assert got[0].description == "Java, Kafka\n\n"
+
+
+def test_added_boards_are_employers_not_relays():
+    from jobhunt import discover as d
+
+    every = {**d.EXTRA_GREENHOUSE, **d.EXTRA_LEVER, **d.EXTRA_ASHBY, **d.EXTRA_SMARTRECRUITERS}
+    assert {"canonical", "supabase", "PHONEPELIMITED", "doordashindia", "snowflake"} <= set(every)
+    for slug, name in every.items():
+        assert not re.search(r"weekday|jobgether|staffing|recruit|consult|placement", f"{slug} {name}", re.I), slug
 
 
 GOOD = "<p>2-4 years of experience with Node.js, NestJS, TypeScript, PostgreSQL and Redis on AWS.</p>"

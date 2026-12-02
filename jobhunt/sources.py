@@ -45,7 +45,31 @@ def _join(*parts: str) -> str:
     return " · ".join(p for p in (x.strip() for x in parts if x) if p)
 
 
-class Greenhouse(GreenhouseSource):
+class _Parallel:
+    """Fetch the company boards a few at a time instead of one after another: with 100+ boards
+    (Lever alone can take 20-80 s a board), one by one would make "Find more jobs" take many minutes."""
+
+    workers = 8
+
+    def fetch(self) -> list[RawPost]:
+        from concurrent.futures import ThreadPoolExecutor
+
+        self.failed: list[str] = []
+
+        def one(item):
+            slug, company = item
+            try:
+                return self.fetch_company(slug, company)
+            except Exception as exc:  # one dead board shouldn't sink the rest
+                log.warning("%s/%s failed: %s", self.name, slug, exc)
+                self.failed.append(f"{slug}: {type(exc).__name__}")
+                return []
+
+        with ThreadPoolExecutor(self.workers) as pool:
+            return [p for got in pool.map(one, self.companies.items()) for p in got]
+
+
+class Greenhouse(_Parallel, GreenhouseSource):
     def fetch_company(self, slug, company):
         data = self.get_json(f"https://boards-api.greenhouse.io/v1/boards/{slug}/jobs", params={"content": "true"})
         out = []
@@ -62,7 +86,7 @@ class Greenhouse(GreenhouseSource):
         return out
 
 
-class Lever(LeverSource):
+class Lever(_Parallel, LeverSource):
     def fetch_company(self, slug, company):
         data = self.get_json(f"https://api.lever.co/v0/postings/{slug}", params={"mode": "json"})
         out = []
@@ -83,7 +107,7 @@ class Lever(LeverSource):
         return out
 
 
-class Ashby(AshbySource):
+class Ashby(_Parallel, AshbySource):
     def fetch_company(self, slug, company):
         data = self.get_json(f"https://api.ashbyhq.com/posting-api/job-board/{slug}")
         out = []
@@ -101,9 +125,13 @@ class Ashby(AshbySource):
         return out
 
 
-class SmartRecruiters(SmartRecruitersSource):
+class SmartRecruiters(_Parallel, SmartRecruitersSource):
     """India postings only (the API filters by country); the pipeline version already adds
-    ", Remote" for remote India roles."""
+    ", Remote" for remote India roles. The fresher site skips "mid-senior level" postings, but
+    that is the level most 2-5 year roles carry (PhonePe's "3-5 years" backend roles, for one),
+    so here only director and executive postings are skipped."""
+
+    skip_levels = {"director", "executive"}
 
 
 # ---------- remote job boards ----------
