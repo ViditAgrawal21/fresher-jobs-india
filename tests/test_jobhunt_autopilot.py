@@ -128,3 +128,33 @@ def test_dashboard_endpoints_for_autopilot_and_email_review(tmp_path):
     assert r.status_code == 200 and r.json()["remembered"] == "talentcrew.io"
     assert c.get("/api/mail-review").json()["items"] == []
     assert c.post("/api/mail-review/link", json={"message_id": "<1@x>", "app_id": "A001"}).status_code == 404
+
+
+def test_auto_apply_only_when_switched_on(tmp_path):
+    runs = []
+    s = JobhuntSettings(_env_file=None, jobhunt_data_dir=str(tmp_path))
+    p = Autopilot(s, start_mail=lambda: None, start_check=lambda: None, start_discover=lambda: None,
+                  queue_tailor=lambda r: None, start_apply=lambda: runs.append(1))
+    t0 = 1_800_000_000
+    assert "apply" not in p.tick(t0)                       # off by default
+    p.set_on(apply_on=True)
+    assert p.tick(t0 + 60) == ["apply"] and runs == [1]    # runs as soon as it's switched on
+    assert p.tick(t0 + 3600) == []                         # then once a day
+    assert "apply" in p.tick(t0 + 60 + 24 * 3600 + 1)        # a day later (with the other daily jobs)
+    assert Autopilot(s, start_mail=None, start_check=None, start_discover=None, queue_tailor=None).status()["apply_on"]
+    p.set_on(apply_on=False)
+    assert p.tick(t0 + 99 * 24 * 3600) == ["mail", "verify", "discover"]
+
+
+def test_dashboard_switches_and_all_fresh(tmp_path):
+    from fastapi.testclient import TestClient
+
+    from jobhunt.server import create_app
+
+    s = JobhuntSettings(_env_file=None, jobhunt_data_dir=str(tmp_path))
+    create_workbook(s.tracker_path)
+    c = TestClient(create_app(s, checker=lambda *a, **k: []))
+    r = c.post("/api/autopilot", json={"apply_on": True}).json()
+    assert r["apply_on"] is True and r["on"] is True
+    assert c.post("/api/autofill", json={"all_ready": True, "limit": 0, "fresh_only": True, "submit": True}).status_code == 400
+    assert c.post("/api/sync-mail", json={"days": 5}).status_code == 400   # no Gmail password in this test

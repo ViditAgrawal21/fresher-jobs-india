@@ -710,16 +710,17 @@ def plan(settings: JobhuntSettings, ids: list[str]) -> list[dict]:
     return out
 
 
-def ready_ids(settings: JobhuntSettings, limit: int = 5) -> list[str]:
-    """Tailored-but-not-sent applications, best first (the order the dashboard board shows)."""
+def ready_ids(settings: JobhuntSettings, limit: int = 5, fresh_only: bool = False) -> list[str]:
+    """Tailored-but-not-sent applications, best first (the order the dashboard board shows).
+    `limit` 0 means all of them; `fresh_only` keeps jobs posted in the last FRESH_JOB_DAYS."""
     from jobhunt.dashboard import build_data
 
     data = build_data(settings)
     # Not advised against, not closed, not older than STALE_JOB_DAYS: fresh jobs first.
     ready = [a for a in data["apps"] if a["status"] in ("Lead", "Tailored") and a["flag"] < 9 and a["fresh"] != "old"
-             and a["posting"] != "Closed" and autofillable(a["url"])]
+             and a["posting"] != "Closed" and autofillable(a["url"]) and (not fresh_only or a["fresh"] == "fresh")]
     ready.sort(key=lambda a: (a["rank"], -(a["fit"] or 0)))
-    return [a["id"] for a in ready[:limit]]
+    return [a["id"] for a in (ready[:limit] if limit else ready)]
 
 
 def _closed(exc: Exception) -> bool:
@@ -728,10 +729,14 @@ def _closed(exc: Exception) -> bool:
 
 
 def run(settings: JobhuntSettings, ids: list[str], session: Session | None = None, *, headless: bool = False,
-        minutes: int = 45, on_submitted=None, lock: threading.Lock | None = None, auto: bool = False) -> Session:
+        minutes: int = 45, on_submitted=None, lock: threading.Lock | None = None, auto: bool = False,
+        batch: int = 5, poll_s: float = 2.0, stall_s: float = 45.0) -> Session:
     """Open each application in its own tab, keep filling as forms change, and record submissions.
 
-    With `auto`, each form is submitted for you once nothing required is missing (see autoapply.py)."""
+    With `auto`, each form is submitted for you once nothing required is missing (see autoapply.py).
+    At most `batch` forms are worked on at once; the next one opens when one is submitted, closed, or
+    has waited `stall_s` seconds for you (a CAPTCHA, a sign-in, an unanswered question). Those tabs stay
+    open for you to finish, and are still watched."""
     from playwright.sync_api import sync_playwright
 
     from jobhunt.autoapply import TabState, step
@@ -754,7 +759,11 @@ def run(settings: JobhuntSettings, ids: list[str], session: Session | None = Non
             ctx = p.chromium.launch_persistent_context(str(profile_dir), headless=headless, viewport=None, **kwargs)
             closed = {"yes": False}
             ctx.on("close", lambda *_: closed.update(yes=True))
-            for job in jobs:
+            pending = list(jobs)
+            waiting_since: dict[str, float] = {}
+
+            def open_next() -> None:
+                job = pending.pop(0)
                 page = ctx.new_page()
                 page.set_default_timeout(ACTION_MS)
                 try:
@@ -768,18 +777,30 @@ def run(settings: JobhuntSettings, ids: list[str], session: Session | None = Non
                            ("LinkedIn" if job["source"] == "LinkedIn" else "Company careers page"))
                 tabs.append((page, job, ans, set(), TabState()))
                 session.jobs[job["id"]] = tabs[-1][4].status()
+
+            def busy() -> int:
+                """Forms still being worked on: not sent, not closed, not stuck waiting for you."""
+                now = time.time()
+                return sum(1 for pg, job, _, _, tab in tabs
+                           if not pg.is_closed() and job["id"] not in session.submitted
+                           and now - waiting_since.get(job["id"], now) < stall_s)
+
+            for job in jobs:
+                session.jobs[job["id"]] = TabState(note="queued").status()
+            while pending and busy() < batch:
+                open_next()
             for blank in [pg for pg in ctx.pages if pg.url in ("about:blank", "")]:
                 if len(ctx.pages) > 1:
                     blank.close()
             session.state = "running"
-            session.message = (f"{len(tabs)} application tab(s) open. "
+            session.message = (f"{len(jobs)} application(s), {min(batch, len(jobs))} at a time. "
                                + ("Each is submitted for you once every required question is answered; anything "
                                   "it can't answer is listed here." if auto else
                                   "Check each form, answer the orange fields and click Submit yourself."))
             deadline = time.time() + minutes * 60
             while time.time() < deadline and not closed["yes"]:
                 open_tabs = [t for t in tabs if not t[0].is_closed()]
-                if not open_tabs:
+                if not open_tabs and not pending:
                     break
                 for pg, job, ans, done, tab in open_tabs:
                     if job["id"] in session.submitted:
@@ -792,6 +813,10 @@ def run(settings: JobhuntSettings, ids: list[str], session: Session | None = Non
                         step(pg, tab, settings=settings, missing=[] if finished else missing_required(pg),
                              is_done=finished, auto=auto)
                         session.jobs[job["id"]] = tab.status()
+                        if tab.state in ("needs_you", "waiting"):
+                            waiting_since.setdefault(job["id"], time.time())
+                        else:
+                            waiting_since.pop(job["id"], None)
                         if finished:
                             session.submitted.append(job["id"])
                             if on_submitted:
@@ -803,9 +828,11 @@ def run(settings: JobhuntSettings, ids: list[str], session: Session | None = Non
                         log.debug("tab %s: %s", job["id"], exc)
                 bank.save()
                 session.questions_waiting = sum(1 for q in bank.unanswered() if q.get("required"))
-                if auto and all(t[1]["id"] in session.submitted for t in tabs):
+                while pending and busy() < batch and not closed["yes"]:
+                    open_next()
+                if auto and not pending and all(t[1]["id"] in session.submitted for t in tabs):
                     break  # every form went through: nothing left to watch
-                time.sleep(2)
+                time.sleep(poll_s)
             if not closed["yes"]:
                 ctx.close()
     except Exception as exc:

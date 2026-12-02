@@ -195,16 +195,21 @@
       <div class="pipe-tools">
         <div class="af-bar" id="af-bar" hidden>
           <label for="af-n">Autofill the top</label>
-          <select id="af-n"><option>3</option><option selected>5</option><option>10</option></select>
+          <select id="af-n"><option>3</option><option selected>5</option><option>10</option><option value="0">all fresh</option></select>
           <span>ready jobs</span>
           <label title="Fill each form and submit it for you once every required question is answered. Forms with a CAPTCHA, a sign-in, or questions it can't answer wait for you.">
             <input type="checkbox" id="af-submit"> Submit for me</label>
           <button type="button" id="af-all" class="go">Start autofill</button>
           <button type="button" id="vf-btn" title="Ask each company's job board whether the job is still open, and when it was published">Check jobs are still open</button>
           <button type="button" id="mail-btn" title="Read your Gmail for replies from companies and move those applications forward">Check email for replies</button>
+          <select id="mail-days" aria-label="How far back to read email">
+            <option value="0">since last check</option><option value="5">look back 5 days</option><option value="14">look back 14 days</option>
+          </select>
           <button type="button" id="fup-btn" hidden title="Write a short follow-up email in your Gmail Drafts for each application with no reply after 7 days. Nothing is sent.">Draft follow-ups</button>
           <label title="While this page's server runs: checks email, checks jobs are still open, searches for new jobs and tailors resumes for the best new matches, on a schedule">
             <input type="checkbox" id="pilot-on"> Autopilot</label>
+          <label title="Once a day, open a browser window and submit fresh Ready jobs whose questions are all answered. CAPTCHAs, sign-ins and unanswered questions wait for you.">
+            <input type="checkbox" id="pilot-apply"> Auto-apply new fresh jobs</label>
         </div>
         <div class="board-note" id="pilot-note" role="status"></div>
         <div class="board-note" id="fup-note" role="status"></div>
@@ -844,7 +849,7 @@
     else if (mailWatching) { mailWatching = false; if (j.changes || j.added) reload(); loadReview(); }
   }
   document.getElementById("mail-btn").addEventListener("click", async () => {
-    try { await post("/api/sync-mail", {}); mailWatching = true; pollMail(); }
+    try { await post("/api/sync-mail", { days: +document.getElementById("mail-days").value }); mailWatching = true; pollMail(); }
     catch (e) { const n = document.getElementById("mail-note"); n.className = "board-note err"; n.textContent = e.message; }
   });
 
@@ -854,10 +859,12 @@
     let j;
     try { j = await (await fetch("/api/autopilot", { cache: "no-store" })).json(); } catch (e) { return; }
     pilotBox.checked = j.on;
+    applyBox.checked = j.apply_on;
     const p = j.plan, n = document.getElementById("pilot-note");
     const every = (h, what) => h > 0 ? `${what} every ${h} h` : null;
     const parts = [every(p.mail_hours, "email"), every(p.verify_hours, "jobs checked"), every(p.discover_hours, "new jobs searched"),
-      p.tailor_per_day > 0 ? `up to ${p.tailor_per_day} resumes a day tailored for new matches with ${p.tailor_min_score}%+ JD match (${j.tailored_today} today)` : null]
+      p.tailor_per_day > 0 ? `up to ${p.tailor_per_day} resumes a day tailored for new matches with ${p.tailor_min_score}%+ JD match (${j.tailored_today} today)` : null,
+      j.apply_on && p.apply_hours > 0 ? `auto-apply to up to ${p.apply_per_run} fresh jobs every ${p.apply_hours} h (next ${j.next.apply})` : null]
       .filter(Boolean);
     n.textContent = j.on
       ? `Autopilot on: ${parts.join(", ")}.` + (p.discover_hours > 0 ? ` Next search ${j.next.discover}.` : "") + (j.log.length ? ` Last: ${j.log[0]}.` : "")
@@ -865,6 +872,14 @@
   }
   pilotBox.addEventListener("change", async () => {
     try { await post("/api/autopilot", { on: pilotBox.checked }); } catch (e) {}
+    pollPilot();
+  });
+  const applyBox = document.getElementById("pilot-apply");
+  applyBox.addEventListener("change", async () => {
+    if (applyBox.checked && !confirm("Once a day, Autopilot will open a browser window and submit fresh Ready jobs whose questions are all answered, without asking each time. Forms with a CAPTCHA, a sign-in or an unanswered question wait for you. Turn it on?")) {
+      applyBox.checked = false; return;
+    }
+    try { await post("/api/autopilot", { apply_on: applyBox.checked }); } catch (e) {}
     pollPilot();
   });
 
@@ -972,8 +987,11 @@
   }
   document.getElementById("af-all").addEventListener("click", () => {
     const n = +document.getElementById("af-n").value;
-    const top = apps().filter(a => ["Lead", "Tailored"].includes(a.status) && a.flag !== 9 && a.fresh !== "old" && a.posting !== "Closed" && AUTO_OK(a.url))
-      .sort((x, y) => ((x.rank ?? 0) - (y.rank ?? 0)) || (y.fit ?? 0) - (x.fit ?? 0)).slice(0, n);
+    // "all fresh" (0): every Ready job posted in the last FRESH_JOB_DAYS, worked through a few tabs at a time.
+    const pool = apps().filter(a => ["Lead", "Tailored"].includes(a.status) && a.flag !== 9 && a.fresh !== "old" && a.posting !== "Closed"
+      && AUTO_OK(a.url) && (n !== 0 || a.fresh === "fresh"))
+      .sort((x, y) => ((x.rank ?? 0) - (y.rank ?? 0)) || (y.fit ?? 0) - (x.fit ?? 0));
+    const top = n === 0 ? pool : pool.slice(0, n);
     if (!top.length) { afStatus({ state: "error", message: "No ready jobs with a company apply link. LinkedIn and Naukri jobs are applied to by hand." }); return; }
     const names = top.map(a => `${a.id} ${a.company}`).join("\n");
     const how = subBox.checked ? "Each form is submitted for you once every required question is answered; the rest wait for you."

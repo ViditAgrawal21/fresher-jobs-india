@@ -8,7 +8,10 @@
   - after each search, tailors a resume for the best new matches, up to AUTO_TAILOR_PER_DAY (5)
     a day: JD match of at least AUTO_TAILOR_MIN_SCORE (70)%, posted in the last FRESH_JOB_DAYS,
     in your places (remote India, remote open to India, your cities). They appear in Ready to
-    apply; applying stays your click (Auto-apply), so nothing is sent without you starting it.
+    apply; applying stays your click (Auto-apply) unless you switch on "Auto-apply new fresh jobs";
+  - with that switch on, every AUTOPILOT_APPLY_HOURS (24) it opens a browser window and submits up to
+    AUTO_APPLY_PER_RUN (10) fresh Ready jobs whose questions are all answered (CAPTCHAs, sign-ins
+    and unanswered questions wait for you, as with the button).
 
 The switch and the times of the last runs are kept in jobhunt/data/autopilot.json, so a restart
 picks up where it left off instead of running everything again.
@@ -29,14 +32,14 @@ log = logging.getLogger(__name__)
 
 class Autopilot:
     def __init__(self, settings: JobhuntSettings, *, start_mail, start_check, start_discover, queue_tailor,
-                 start_followups=None):
+                 start_followups=None, start_apply=None):
         self.settings = settings
         self.path = settings.data_dir / "autopilot.json"
         self.start = {"mail": start_mail, "verify": start_check, "discover": start_discover,
-                      "followups": start_followups or (lambda: False)}
+                      "followups": start_followups or (lambda: False), "apply": start_apply or (lambda: False)}
         self.queue_tailor = queue_tailor
         self.lock = threading.Lock()
-        self.state = {"on": True, "last": {}, "tailored": {"day": "", "count": 0}, "log": []}
+        self.state = {"on": True, "apply_on": False, "last": {}, "tailored": {"day": "", "count": 0}, "log": []}
         if self.path.exists():
             try:
                 self.state.update(json.loads(self.path.read_text(encoding="utf-8")))
@@ -47,7 +50,8 @@ class Autopilot:
     def hours(self, kind: str) -> float:
         s = self.settings
         return {"mail": s.autopilot_mail_hours, "verify": s.autopilot_verify_hours,
-                "discover": s.autopilot_discover_hours, "followups": s.autopilot_followup_hours}[kind]
+                "discover": s.autopilot_discover_hours, "followups": s.autopilot_followup_hours,
+                "apply": s.autopilot_apply_hours if self.state.get("apply_on") else 0}[kind]
 
     def _save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -56,9 +60,14 @@ class Autopilot:
     def _note(self, text: str, now: float) -> None:
         self.state["log"] = (self.state.get("log", []) + [f"{datetime.fromtimestamp(now):%d %b %H:%M} {text}"])[-12:]
 
-    def set_on(self, on: bool) -> None:
+    def set_on(self, on: bool | None = None, apply_on: bool | None = None) -> None:
         with self.lock:
-            self.state["on"] = bool(on)
+            if on is not None:
+                self.state["on"] = bool(on)
+            if apply_on is not None:
+                self.state["apply_on"] = bool(apply_on)
+                if apply_on:
+                    self.state["last"].pop("apply", None)  # first run as soon as it's switched on
             self._save()
 
     def tick(self, now: float | None = None) -> list[str]:
@@ -68,7 +77,7 @@ class Autopilot:
         with self.lock:
             if not self.state.get("on"):
                 return []
-            for kind in ("mail", "verify", "discover", "followups"):
+            for kind in ("mail", "verify", "discover", "followups", "apply"):
                 hours = self.hours(kind)
                 if hours <= 0:
                     continue
@@ -83,7 +92,8 @@ class Autopilot:
                     continue
                 self.state["last"][kind] = now
                 self._note({"mail": "checked email", "verify": "checked jobs are still open",
-                            "discover": "searched for new jobs", "followups": "drafted follow-ups"}[kind], now)
+                            "discover": "searched for new jobs", "followups": "drafted follow-ups",
+                            "apply": "started auto-apply for fresh jobs"}[kind], now)
                 started.append(kind)
             if started:
                 self._save()
@@ -118,13 +128,14 @@ class Autopilot:
         now = now or time.time()
         s = self.settings
         nxt = {}
-        for kind in ("mail", "verify", "discover", "followups"):
+        for kind in ("mail", "verify", "discover", "followups", "apply"):
             last = self.state["last"].get(kind)
             nxt[kind] = datetime.fromtimestamp(last + self.hours(kind) * 3600).strftime("%d %b %H:%M") if last else "soon"
-        return {"on": bool(self.state.get("on")), "next": nxt, "log": list(reversed(self.state.get("log", [])))[:6],
+        return {"on": bool(self.state.get("on")), "apply_on": bool(self.state.get("apply_on")), "next": nxt, "log": list(reversed(self.state.get("log", [])))[:6],
                 "tailored_today": self.state["tailored"]["count"] if self.state["tailored"].get("day") == date.today().isoformat() else 0,
                 "plan": {"mail_hours": s.autopilot_mail_hours, "verify_hours": s.autopilot_verify_hours,
                          "discover_hours": s.autopilot_discover_hours, "followup_hours": s.autopilot_followup_hours,
+                         "apply_hours": s.autopilot_apply_hours, "apply_per_run": s.auto_apply_per_run,
                          "tailor_per_day": s.auto_tailor_per_day,
                          "tailor_min_score": s.auto_tailor_min_score}}
 

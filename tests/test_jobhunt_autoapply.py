@@ -299,3 +299,45 @@ def test_questions_command_and_files_with_a_bom(tmp_path, monkeypatch, capsys):
     assert "questions.yaml:" in out and "2 questions saved; 1 required ones need your answer" in out
     assert "What excites you about {company}?" in out and (tmp_path / "answers.yaml").exists()
     assert QuestionBank(tmp_path / "questions.yaml").answer("Is your primary programming language Go?") == "No"
+
+
+def test_auto_apply_works_through_many_jobs_a_few_at_a_time(tmp_path, monkeypatch):
+    """The real loop in a real (headless) browser: 6 forms it can answer, 1 it can't, 2 open at once."""
+    if not _chromium():
+        pytest.skip("no Chromium")
+    from urllib.parse import quote
+
+    ok = ("<form onsubmit=\"event.preventDefault(); document.body.innerHTML='<h1>Thank you for applying!</h1>'\">"
+          '<label for="fn">First Name *</label><input id="fn" required><button type="submit">Submit application</button></form>')
+    stuck = ok.replace("<button", '<label for="q">Your favourite colour? *</label><input id="q" required><button')
+    jobs = [{"id": f"A{i:03d}", "company": f"Co{i}", "role": "SDE", "url": "data:text/html," + quote(stuck if i == 3 else ok),
+             "resume": None, "note": "", "source": ""} for i in range(1, 8)]
+    monkeypatch.setattr(autofill, "plan", lambda s, ids: jobs)
+    s = JobhuntSettings(_env_file=None, jobhunt_data_dir=str(tmp_path), chromium_path=_chromium())
+    seen_open = []
+
+    def submitted(app_id):
+        if not seen_open:  # how many forms had been opened when the first one went through
+            seen_open.append(sum(1 for j in session.jobs.values() if j["note"] != "queued"))
+
+    session = autofill.Session(ids=[j["id"] for j in jobs])
+    autofill.run(s, session.ids, session, headless=True, auto=True, batch=2, poll_s=0.2, stall_s=0.5, minutes=0.4,
+                 on_submitted=submitted)
+    assert sorted(session.submitted) == ["A001", "A002", "A004", "A005", "A006", "A007"]
+    assert session.jobs["A003"]["state"] == "needs_you" and "Your favourite colour?" in session.jobs["A003"]["missing"]
+    assert seen_open == [2]                                   # two at a time, not all seven at once
+    assert session.state == "done" and "Not submitted: A003" in session.message
+
+
+def test_ready_ids_all_and_fresh_only(monkeypatch):
+    apps = [{"id": "A1", "status": "Tailored", "flag": 0, "fresh": "fresh", "posting": "Open", "url": "https://x/1", "rank": 1, "fit": 80},
+            {"id": "A2", "status": "Tailored", "flag": 0, "fresh": "aging", "posting": "Open", "url": "https://x/2", "rank": 101, "fit": 90},
+            {"id": "A3", "status": "Tailored", "flag": 0, "fresh": "old", "posting": "Open", "url": "https://x/3", "rank": 201, "fit": 95},
+            {"id": "A4", "status": "Tailored", "flag": 0, "fresh": "fresh", "posting": "Closed", "url": "https://x/4", "rank": 0, "fit": 99},
+            {"id": "A5", "status": "Applied", "flag": 0, "fresh": "fresh", "posting": "Open", "url": "https://x/5", "rank": 0, "fit": 99},
+            {"id": "A6", "status": "Tailored", "flag": 0, "fresh": "fresh", "posting": "Open", "url": "https://www.linkedin.com/jobs/6", "rank": 0, "fit": 99},
+            {"id": "A7", "status": "Tailored", "flag": 0, "fresh": "fresh", "posting": "Open", "url": "https://x/7", "rank": 2, "fit": 70}]
+    monkeypatch.setattr("jobhunt.dashboard.build_data", lambda s: {"apps": apps})
+    assert autofill.ready_ids(SETTINGS, 0) == ["A1", "A7", "A2"]
+    assert autofill.ready_ids(SETTINGS, 0, fresh_only=True) == ["A1", "A7"]
+    assert autofill.ready_ids(SETTINGS, 1) == ["A1"]

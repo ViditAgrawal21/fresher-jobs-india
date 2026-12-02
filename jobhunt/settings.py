@@ -53,6 +53,10 @@ class JobhuntSettings(BaseSettings):
     autopilot_verify_hours: float = 12
     autopilot_discover_hours: float = 24
     autopilot_followup_hours: float = 24   # draft follow-ups in Gmail for applications with no reply
+    # Auto-apply on autopilot (switched on from the dashboard): how often it submits fresh Ready jobs
+    # whose questions are all answered, and at most how many per run.
+    autopilot_apply_hours: float = 24
+    auto_apply_per_run: int = 10
     auto_tailor_per_day: int = 5
     auto_tailor_min_score: int = 70
 

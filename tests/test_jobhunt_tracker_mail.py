@@ -216,3 +216,51 @@ def test_fetch_gmail_filters_on_gmail_and_batches(monkeypatch):
     assert FakeImap.fetches[0][0] == b"1,2,3,4"           # headers in one batch
     assert FakeImap.fetches[1][0] == b"1,3"               # full text only for new mail not sent by you
     assert seen == [(2, 2)]
+
+
+@pytest.mark.parametrize("sender,subject,body,company,role", [
+    ("Acme Careers <no-reply@acme.com>", "Thank you for your interest in Acme Labs", "We'll be in touch.", "Acme Labs",
+     "(role not in email)"),
+    ("noreply@zeta.tech", "Thank you for applying for the Backend Engineer position at Zeta", "Hi Vidit", "Zeta",
+     "Backend Engineer"),
+    ("LinkedIn <jobs-noreply@linkedin.com>", "Vidit, your application was sent to Postman",
+     "Your application was sent to Postman\nSoftware Engineer II\nPostman · Bengaluru, Karnataka, India\nApplied on 28 Nov",
+     "Postman", "Software Engineer II"),
+])
+def test_more_confirmation_wordings(sender, subject, body, company, role):
+    from jobhunt.mailsync import application_from_email
+    got = application_from_email(mail(sender, subject, body))
+    assert (got["company"], got["role"]) == (company, role)
+
+
+def test_career_site_confirmation_from_a_company_address_is_added(tracker: Tracker):
+    rep = process(tracker, [mail("noreply@zeta.tech", "Thank you for applying for the Backend Engineer position at Zeta",
+                                 "Hi Vidit, thanks for applying.")])
+    assert [(n["company"], n["role"]) for _, n in rep.added] == [("Zeta", "Backend Engineer")]
+    vague = process(tracker, [mail("news@shop.com", "Thank you for your order", "", minutes=5)])
+    assert vague.added == []
+
+
+def test_look_back_rereads_mail_not_in_the_email_log(tmp_path, monkeypatch):
+    from jobhunt.mailsync import load_state, run_sync, save_state
+    from jobhunt.settings import JobhuntSettings
+
+    s = JobhuntSettings(_env_file=None, jobhunt_data_dir=str(tmp_path), gmail_address="me@example.com",
+                        gmail_app_password="abcdefghijklmnop")
+    create_workbook(s.tracker_path)
+    t = Tracker(s.tracker_path)
+    t.log_email(received=datetime(2026, 11, 29, 9), **{"from": "x@a.com"}, subject="s", app_id="A001", company="A",
+                signal="Other", action="logged", message_id="<logged@x>")
+    t.save()
+    state = load_state(tmp_path / "mail_state.json")
+    state.update(last_sync="2026-12-01", processed=["<seen-not-logged@x>", "<logged@x>"])
+    save_state(tmp_path / "mail_state.json", state)
+    calls = []
+
+    def fake_fetch(address, password, since, host, skip_ids, **kw):
+        calls.append((since, set(skip_ids)))
+        return []
+    run_sync(s, fetch=fake_fetch)
+    run_sync(s, fetch=fake_fetch, look_back_days=5)
+    assert calls[0][1] == {"<seen-not-logged@x>", "<logged@x>"}         # normal: skip everything seen
+    assert calls[1][0] == date.today() - timedelta(days=5) and calls[1][1] == {"<logged@x>"}  # look back: re-read the rest

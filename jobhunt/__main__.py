@@ -220,7 +220,8 @@ def cmd_sync_mail(args, s) -> None:
     address, _ = s.gmail_login
     print(f"Reading {address or 'your Gmail'}...")
     try:
-        out = mailsync.run_sync(s, since=_date(args.since), dry_run=args.dry_run, auto_add=not args.no_add)
+        out = mailsync.run_sync(s, since=_date(args.since), dry_run=args.dry_run, auto_add=not args.no_add,
+                                look_back_days=args.look_back)
     except RuntimeError as exc:
         _fail(str(exc))
     report, mails = out["report"], out["mails"]
@@ -321,7 +322,7 @@ def cmd_autofill(args, s) -> None:
     from jobhunt import autofill
 
     autofill.load_answers(s)  # creates jobhunt/data/answers.yaml on first use
-    ids = autofill.ready_ids(s, args.limit) if args.all_ready else [i.upper() for i in args.ids]
+    ids = autofill.ready_ids(s, args.limit, args.fresh_only) if args.all_ready else [i.upper() for i in args.ids]
     if not ids:
         _fail("give application IDs (e.g. A010 A031) or --all-ready")
     jobs = autofill.plan(s, ids)
@@ -492,6 +493,8 @@ def main(argv: list[str] | None = None) -> None:
     a = sub.add_parser("sync-mail", help="read Gmail and update the tracker")
     a.add_argument("--since", help="YYYY-MM-DD, default: last sync")
     a.add_argument("--dry-run", action="store_true")
+    a.add_argument("--look-back", type=int, default=0, metavar="DAYS",
+                   help="read the last DAYS days again (mail not yet in the Email Log), e.g. 5")
     a.add_argument("--no-add", action="store_true",
                    help="don't create rows for 'application received' emails about untracked jobs")
 
@@ -539,7 +542,8 @@ def main(argv: list[str] | None = None) -> None:
     a = sub.add_parser("autofill", help="fill application forms for you to check and submit")
     a.add_argument("ids", nargs="*", help="application IDs, e.g. A010 A031")
     a.add_argument("--all-ready", action="store_true", help="the best ready-to-apply jobs (see --limit)")
-    a.add_argument("--limit", type=int, default=5)
+    a.add_argument("--limit", type=int, default=5, help="how many (0: all of them)")
+    a.add_argument("--fresh-only", action="store_true", help="only jobs posted in the last FRESH_JOB_DAYS")
     a.add_argument("--minutes", type=int, default=45, help="close the browser after this long")
     a.add_argument("--submit", action="store_true",
                    help="submit each form for you once every required question is answered (questions.yaml)")

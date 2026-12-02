@@ -87,13 +87,19 @@ class LinkMail(BaseModel):
 
 
 class PilotSwitch(BaseModel):
-    on: bool
+    on: bool | None = None
+    apply_on: bool | None = None
+
+
+class MailSyncRequest(BaseModel):
+    days: int = Field(0, ge=0, le=60)  # look back this many days, re-reading mail not yet in the Email Log
 
 
 class AutofillRequest(BaseModel):
-    ids: list[str] = Field(default_factory=list, max_length=10)
+    ids: list[str] = Field(default_factory=list, max_length=60)
     all_ready: bool = False
-    limit: int = Field(5, ge=1, le=10)
+    limit: int = Field(5, ge=0, le=60)      # 0: all of them
+    fresh_only: bool = False                # only jobs posted in the last FRESH_JOB_DAYS
     submit: bool = False  # submit each form for you once every required question is answered
 
 
@@ -202,23 +208,23 @@ def create_app(settings: JobhuntSettings, *, runner=None, port: int = DEFAULT_PO
         return start_check().status()
 
     # ---------- replies from companies (Gmail) ----------
-    def mail_default():
+    def mail_default(days: int = 0):
         from jobhunt.mailsync import run_sync
 
         def progress(done, total):
             mail["message"] = f"Reading job-related emails: {done} of {total}…"
-        return run_sync(settings, lock=lock, progress=progress)
+        return run_sync(settings, lock=lock, progress=progress, look_back_days=days)
 
     mailer_fn = mailer or mail_default
 
-    def start_mail() -> dict:
+    def start_mail(days: int = 0) -> dict:
         if mail["thread"] is not None and mail["thread"].is_alive():
             return mail_status()
 
         def work():
-            mail.update(state="running", message="Reading your Gmail for replies…")
+            mail.update(state="running", message=f"Reading your Gmail{f' (last {days} days)' if days else ''} for replies…")
             try:
-                out = mailer_fn()
+                out = mailer_fn(days) if days else mailer_fn()
                 rep_ = out["report"]
                 for ch in rep_.changes:
                     if ch.new_status in PREP_STAGES:
@@ -357,11 +363,11 @@ def create_app(settings: JobhuntSettings, *, runner=None, port: int = DEFAULT_PO
         return mail_status()
 
     @app.post("/api/sync-mail")
-    def sync_mail_start():
+    def sync_mail_start(req: MailSyncRequest | None = None):
         if not all(settings.gmail_login):
             raise HTTPException(400, "Add GMAIL_APP_PASSWORD (a 16-letter Google App Password) and CANDIDATE_EMAIL to .env, "
                                      "then restart the dashboard.")
-        return start_mail()
+        return start_mail(req.days if req else 0)
 
     # ---------- autopilot ----------
     from jobhunt.autopilot import Autopilot
@@ -373,7 +379,8 @@ def create_app(settings: JobhuntSettings, *, runner=None, port: int = DEFAULT_PO
 
     pilot = Autopilot(settings, start_mail=lambda: start_mail() if all(settings.gmail_login) else False,
                       start_check=start_check, start_discover=lambda: start_discover(label="Find more jobs (autopilot)"),
-                      queue_tailor=pilot_tailor, start_followups=start_followups)
+                      queue_tailor=pilot_tailor, start_followups=start_followups,
+                      start_apply=lambda: start_auto_apply())  # defined further down; looked up when it runs
 
     @app.get("/api/autopilot")
     def autopilot_status():
@@ -381,8 +388,8 @@ def create_app(settings: JobhuntSettings, *, runner=None, port: int = DEFAULT_PO
 
     @app.post("/api/autopilot")
     def autopilot_set(req: PilotSwitch):
-        pilot.set_on(req.on)
-        if req.on:
+        pilot.set_on(req.on, req.apply_on)
+        if req.on or req.apply_on:
             threading.Thread(target=pilot.tick, daemon=True).start()
         return pilot.status()
 
@@ -508,13 +515,27 @@ def create_app(settings: JobhuntSettings, *, runner=None, port: int = DEFAULT_PO
         s = job["session"]
         return s.status() if s else {"ids": [], "state": "idle", "message": "", "submitted": [], "filled": {}}
 
+    def start_auto_apply():
+        """Autopilot: submit fresh Ready jobs whose questions are all answered."""
+        if job["thread"] is not None and job["thread"].is_alive():
+            return False  # a run is going: try again on the next tick
+        with lock:
+            ids = autofill.ready_ids(settings, settings.auto_apply_per_run, fresh_only=True)
+        if not ids:
+            return None
+        try:
+            autofill_start(AutofillRequest(ids=ids, submit=True))
+        except HTTPException:
+            pass
+        return None
+
     @app.post("/api/autofill")
     def autofill_start(req: AutofillRequest):
         if job["thread"] is not None and job["thread"].is_alive():
             raise HTTPException(409, "Autofill is already running. Finish those tabs or close the browser window first.")
         if req.all_ready:
             with lock:
-                ids = autofill.ready_ids(settings, req.limit)
+                ids = autofill.ready_ids(settings, req.limit, req.fresh_only)
         else:
             ids = [i.strip().upper() for i in req.ids if i.strip()]
         jobs = autofill.plan(settings, ids)

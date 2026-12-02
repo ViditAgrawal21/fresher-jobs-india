@@ -81,7 +81,10 @@ _APPLIED_TO = [
     re.compile(r"(?i:you|you've|you have) applied (?i:to|at|for) (?:the )?(?P<role>[^,.!?|\n]{3,80}?) (?:role |position )?at "
                r"(?P<company>[A-Z][^,.!?|\n]{1,60})"),
     re.compile(r"(?i:application) for (?:the )?(?P<role>[^,.!?|\n]{3,80}?) (?:role |position )?at (?P<company>[A-Z][^,.!?|\n]{1,60})"),
+    re.compile(r"(?i:applying) for (?:the )?(?P<role>[^,.!?|\n]{3,80}?) (?:role |position |job |opening )?(?i:at|with) "
+               r"(?P<company>[A-Z][^,.!?|\n]{1,60})"),
     re.compile(r"(?i:applying|applied|application) (?:to|at|with) (?P<company>[A-Z][^,.!?|\n]{1,60})"),
+    re.compile(r"(?i:interest in) (?:joining |working (?:at|with) )?(?P<company>[A-Z][^,.!?|\n]{1,60})"),
 ]
 _SENDER_NOISE = re.compile(r"\b(?:careers?|hiring|talent|recruiting|recruitment|team|jobs|hr|people|no-?reply|notifications?)\b",
                            re.I)
@@ -238,12 +241,22 @@ def application_from_email(mail: MailItem) -> dict | None:
         company = _SENDER_NOISE.sub(" ", name).strip(" -:,")  # "Razorpay Hiring Team" -> "Razorpay"
     company = re.sub(r"\s+(?:and|for|via|on)\s.*$", "", company)
     company = re.sub(r"\s+", " ", company).strip()
-    if not company or len(company) > 50 or company.lower() in {"us", "our team", "the company", "you"}:
+    if not company or len(company) > 50 or company.lower() in {"us", "our team", "the company", "you", "this role", "the role"}:
         return None
+    if not role:  # LinkedIn puts the job title on the line above "Company · Location"
+        m = re.search(rf"(?m)^\s*(?P<role>[^\n]{{3,80}}?)\s*\n\s*{re.escape(company)}\s*[·•|\-]", mail.body[:3000])
+        if m and not re.search(r"application|sent|applied", m.group("role"), re.I):
+            role = m.group("role").strip()
     portal = _PORTAL.search(mail.sender)
     source = portal.group(0).capitalize() if portal else ("Company site" if _ATS.search(addr) else "Email / cold")
     source = {"Linkedin": "LinkedIn", "Aperture": "Other"}.get(source, source)
     return {"company": company, "role": role or "(role not in email)", "source": source}
+
+
+def names_company(mail: MailItem) -> bool:
+    """The subject or opening line says which company you applied to ("thank you for applying to Acme")."""
+    text = f"{mail.subject}\n{mail.body[:400]}"
+    return any(rx.search(text) for rx in _APPLIED_TO)
 
 
 # ---------- applying to the tracker ----------
@@ -260,7 +273,10 @@ def process(tracker: Tracker, mails: list[MailItem], *, my_address: str = "", dr
         signal = classify(mail)
         if app is None:
             relevant = is_recruiting_sender(mail) or _PORTAL.search(mail.sender)
-            new = application_from_email(mail) if (auto_add and signal == "Acknowledged" and relevant) else None
+            # A confirmation counts when it comes from a hiring sender or a job portal, or names the
+            # company itself (a company's own no-reply address: "Thank you for applying to Acme").
+            new = application_from_email(mail) if (auto_add and signal == "Acknowledged"
+                                                    and (relevant or names_company(mail))) else None
             if new and len(companies) <= 1:
                 report.added.append((mail, new))
                 if not dry_run:
@@ -361,7 +377,7 @@ def parse_message(raw: bytes) -> MailItem:
 
 # Gmail-side filter: only mail that could be about a job application. Gmail applies it before
 # anything is downloaded, so a mailbox of tens of thousands of emails costs a few seconds.
-GMAIL_FILTER = ("-in:sent -in:chats -category:promotions -category:social -category:forums "
+GMAIL_FILTER = ("-in:sent -in:chats -category:promotions -category:forums "  # Social stays: LinkedIn's confirmations
                 # Job alerts and recommendations aren't replies; application confirmations come from other senders.
                 "-from:jobalerts-noreply@linkedin.com -from:jobs-listings@linkedin.com -from:naukrialerts@naukri.com "
                 "-from:alert@indeed.com -subject:\"job alert\" -subject:\"jobs for you\" -subject:\"recommended jobs\" "
@@ -470,8 +486,17 @@ def explain_login_error(exc: Exception) -> str:
     return f"Gmail sync failed: {text.splitlines()[0] if text else type(exc).__name__}"
 
 
+def logged_message_ids(tracker: Tracker) -> set[str]:
+    """Message-IDs already written to the Email Log (they changed or recorded something)."""
+    ws = tracker.mail
+    col = next((c for c in range(1, ws.max_column + 1) if str(ws.cell(row=1, column=c).value or "").lower() == "message-id"), None)
+    if col is None:
+        return set()
+    return {str(ws.cell(row=r, column=col).value) for r in range(2, ws.max_row + 1) if ws.cell(row=r, column=col).value}
+
+
 def run_sync(settings, *, lock=None, since: date | None = None, dry_run: bool = False, auto_add: bool = True,
-             fetch=None, progress=None) -> dict:
+             fetch=None, progress=None, look_back_days: int = 0) -> dict:
     """Read new mail and update the tracker. Network first, then the tracker under `lock`.
 
     Returns {report, mails, address, since}; raises RuntimeError with explain_login_error's text."""
@@ -483,10 +508,16 @@ def run_sync(settings, *, lock=None, since: date | None = None, dry_run: bool = 
                            "to track replies from your Gmail.")
     state_path = settings.data_dir / "mail_state.json"
     state = load_state(state_path)
+    skip = set(state["processed"])
+    if look_back_days:
+        # Read the last N days again: emails seen before but not acted on (a confirmation the old
+        # rules missed) get another look; ones already in the Email Log are never counted twice.
+        since = date.today() - timedelta(days=look_back_days)
+        skip = logged_message_ids(Tracker(settings.tracker_path))
     since = since or default_since(state, Tracker(settings.tracker_path), settings.mail_since)
     try:
         kw = {"progress": progress} if progress else {}
-        mails = (fetch or fetch_gmail)(address, password, since, settings.imap_host, skip_ids=set(state["processed"]), **kw)
+        mails = (fetch or fetch_gmail)(address, password, since, settings.imap_host, skip_ids=skip, **kw)
     except Exception as exc:
         raise RuntimeError(explain_login_error(exc)) from exc
     with lock or nullcontext():
@@ -497,7 +528,8 @@ def run_sync(settings, *, lock=None, since: date | None = None, dry_run: bool = 
             t.save()
     if not dry_run:
         state["last_sync"] = date.today().isoformat()
-        state["processed"] += [m.message_id for m in mails if m.message_id]
+        seen = set(state["processed"])
+        state["processed"] += [m.message_id for m in mails if m.message_id and m.message_id not in seen]
         _add_to_review(state, report)
         save_state(state_path, state)
     return {"report": report, "mails": mails, "address": address, "since": since}
