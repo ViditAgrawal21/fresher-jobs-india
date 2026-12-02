@@ -92,7 +92,38 @@ def ats_ref(url: str, lead_key: str = "") -> tuple[str, str, str] | None:
         return "smartrecruiters", parts[0], parts[1].split("-")[0]
     if host.endswith(".oraclecloud.com") and (m := re.search(r"/sites/([^/]+)/job/(\d+)", u.path)):
         return "oracle", f"{host}|{m[1]}", m[2]
+    if host.endswith(".myworkdayjobs.com"):
+        return workday_ref(url)
     return None
+
+
+def workday_ref(url: str) -> tuple[str, str, str] | None:
+    """("workday", "host|site", "/job/...") from https://<host>/[en-US/]<site>/job/<place>/<title>_<id>[/apply...]."""
+    u = urlparse(url or "")
+    parts = [p for p in u.path.split("/") if p]
+    if parts and re.fullmatch(r"[a-z]{2}-[A-Z]{2}", parts[0]):
+        parts = parts[1:]
+    if len(parts) < 3 or parts[1] != "job":
+        return None
+    rest = parts[1:]
+    if "apply" in rest:
+        rest = rest[:rest.index("apply")]
+    return "workday", f"{u.netloc.lower()}|{parts[0]}", "/" + "/".join(rest)
+
+
+def workday_info(client: httpx.Client, board: str, job: str) -> dict | None:
+    """The posting's details from the careers site's own JSON, None when it's gone. Raises
+    PermissionError when Workday answers with its security check instead."""
+    host, site = board.split("|", 1)
+    r = client.get(f"https://{host}/wday/cxs/{host.split('.')[0]}/{site}{job}",
+                   headers={"Accept": "application/json", "Accept-Language": "en-US"})
+    if r.status_code in (404, 410):
+        return None
+    if r.status_code in (403, 429) or "json" not in r.headers.get("content-type", ""):
+        raise PermissionError("Workday asked for a security check")
+    r.raise_for_status()
+    data = r.json()
+    return data if data.get("jobPostingInfo") else None
 
 
 def check_posting(client: httpx.Client, url: str, lead_key: str = "", today: date | None = None,
@@ -150,6 +181,16 @@ def check_posting(client: httpx.Client, url: str, lead_key: str = "", today: dat
             if end and end < today:
                 return Check("Closed", posted, f"applications closed on {end:%d %b %Y}")
             return Check("Open", posted, f"apply by {end:%d %b}" if end else "")
+        if ats == "workday":
+            data = workday_info(client, board, job)
+            if data is None:
+                return Check("Closed", detail="taken down from the company's Workday careers site")
+            j = data["jobPostingInfo"]
+            if j.get("canApply") is False or j.get("posted") is False:
+                return Check("Closed", _date(j.get("startDate")), "the careers site no longer takes applications")
+            return Check("Open", _date(j.get("startDate")))
+    except PermissionError:
+        return Check("Unknown", detail="Workday asked for a security check; open the link to see the job")
     except (httpx.HTTPError, ValueError) as exc:
         return Check("Unknown", detail=f"couldn't reach the job board ({type(exc).__name__})")
     return Check("Unknown")
@@ -207,6 +248,18 @@ def verify_applications(settings: JobhuntSettings, ids: list[str] | None = None,
     client = client or httpx.Client(timeout=25, follow_redirects=True, headers={"User-Agent": "jobhunt (personal job search)"})
     ashby: dict = {}
     done, count_lock = [0], threading.Lock()
+    # Jobs saved with a remote job board's link: use the company's own posting when it can be found.
+    from jobhunt.applylink import direct_links, is_relay
+
+    moved: dict[str, str] = {}
+    relay = [{"id": i, "company": c, "title": r, "url": u} for i, c, r, u, _ in todo if is_relay(u)]
+    if relay:
+        try:
+            direct_links(relay, client)
+        except Exception as exc:
+            log.warning("company links for job-board jobs: %s", exc)
+        moved = {row["id"]: row["url"] for row in relay if not is_relay(row["url"])}
+        todo = [(i, c, r, moved.get(i, u), k) for i, c, r, u, k in todo]
 
     def one(item) -> Result:
         app_id, company, role, url, key = item
@@ -235,6 +288,10 @@ def verify_applications(settings: JobhuntSettings, ids: list[str] | None = None,
             values = {"posting": f"{c.state}: {c.detail}" if c.detail else c.state, "checked": today}
             if res.check.posted:
                 values["posted"] = res.check.posted
+            if res.id in moved:
+                values["url"] = moved[res.id]
+                tracker.append_note(res.id, f"[{today:%d %b}] link changed from the job board's listing to the "
+                                            f"company's own posting: {moved[res.id]}")
             tracker.update(res.id, **values)
             if res.check.state == "Closed" and app["status"] in READY:
                 tracker.move(res.id, "Withdrawn", today, note=f"job closed: {res.check.detail}", via="check")

@@ -141,7 +141,10 @@ def step(page, tab: TabState, *, settings: JobhuntSettings, missing: list[str], 
         tab.last_click = time.time()
         tab.state, tab.note = "filling", "Going to the next page of the form…"
     elif not submit and not nxt:
-        tab.state, tab.note = "needs_you", "Couldn't find the Submit button on this page: finish it here."
+        from jobhunt.applylink import RELAY_NOTE, is_relay
+
+        tab.state = "needs_you"
+        tab.note = RELAY_NOTE if is_relay(page.url) else "Couldn't find the Submit button on this page: finish it here."
     else:
         tab.state, tab.note = "needs_you", "Submit didn't go through twice: check the form in this tab."
     return tab

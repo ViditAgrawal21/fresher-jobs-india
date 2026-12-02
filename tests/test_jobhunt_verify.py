@@ -101,6 +101,26 @@ def test_verify_records_results_and_withdraws_closed_jobs(tmp_path: Path):
     assert verify.summary(results, TODAY, 30, 60) == "1 still open, 1 closed."
 
 
+def test_verify_swaps_a_job_board_link_for_the_company_s_own(tmp_path: Path):
+    s = JobhuntSettings(_env_file=None, jobhunt_data_dir=str(tmp_path))
+    create_workbook(s.tracker_path)
+    t = Tracker(s.tracker_path)
+    t.add_application(company="Acme", role="Backend Engineer", status="Tailored",
+                      url="https://remotive.com/remote-jobs/software-dev/acme-backend-engineer-1")
+    t.add_application(company="Nobody", role="Backend Engineer", status="Tailored",
+                      url="https://jobicy.com/jobs/2-backend-engineer")
+    t.save()
+    gh = "https://boards-api.greenhouse.io/v1/boards/acme/jobs"
+    c = board({gh + "/7": (200, {"first_published": "2026-11-20T10:00:00Z", "application_deadline": None}),
+               gh: (200, {"jobs": [{"id": 7, "title": "Backend Engineer", "location": {"name": "India"}}]})})
+    verify.verify_applications(s, client=c, today=TODAY)
+    t = Tracker(s.tracker_path)
+    a1, a2 = t.find("A001"), t.find("A002")
+    assert a1["url"] == "https://job-boards.greenhouse.io/acme/jobs/7" and a1["posting"] == "Open"
+    assert "company's own posting" in a1["notes"]
+    assert a2["url"] == "https://jobicy.com/jobs/2-backend-engineer" and not a2["notes"]
+
+
 # ---------- discover: freshness cap and authenticity ----------
 
 PROFILE = load_profile(Path(__file__).resolve().parents[1] / "jobhunt" / "profile.yaml")

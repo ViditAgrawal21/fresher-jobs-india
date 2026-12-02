@@ -149,6 +149,86 @@ def test_added_boards_are_employers_not_relays():
         assert not re.search(r"weekday|jobgether|staffing|recruit|consult|placement", f"{slug} {name}", re.I), slug
 
 
+
+WD = "https://barclays.wd3.myworkdayjobs.com/wday/cxs/barclays/External_Career_Site_Barclays"
+
+
+def workday_client(blocked: bool = False, calls: list | None = None) -> httpx.Client:
+    facets = [{"facetParameter": "locationMainGroup", "values": [
+        {"facetParameter": "locationCountry", "descriptor": "Country", "values": [
+            {"descriptor": "India", "id": "IN1", "count": 9}, {"descriptor": "United Kingdom", "id": "UK1", "count": 90}]}]}]
+    postings = [
+        {"title": "Full Stack Developer", "externalPath": "/job/Pune/Full-Stack-Developer_JR-1", "locationsText": "Pune",
+         "postedOn": "Posted 3 Days Ago", "bulletFields": ["JR-1"]},
+        {"title": "Vice President - Engineering", "externalPath": "/job/Pune/VP_JR-2", "locationsText": "Pune",
+         "postedOn": "Posted Today", "bulletFields": ["JR-2"]},
+        {"title": "Software Engineer", "externalPath": "/job/Pune/Software-Engineer_JR-3", "locationsText": "Pune",
+         "postedOn": "Posted 30+ Days Ago", "bulletFields": ["JR-3"]},
+        {"title": "Operations Analyst", "externalPath": "/job/Pune/Ops_JR-4", "locationsText": "Pune",
+         "postedOn": "Posted Today", "bulletFields": ["JR-4"]}]
+    detail = {"jobPostingInfo": {"title": "Full Stack Developer", "jobDescription": "<p>React, Node.js</p>",
+                                 "location": "Pune Gera Commerzone SEZ", "startDate": "2026-11-29", "jobReqId": "JR-1",
+                                 "externalUrl": "https://barclays.wd3.myworkdayjobs.com/External_Career_Site_Barclays/job/Pune/Full-Stack-Developer_JR-1"},
+              "hiringOrganization": {"name": "Barclays"}}
+
+    def handler(request):
+        if calls is not None:
+            calls.append((request.method, request.url.path, request.content))
+        if blocked:
+            return httpx.Response(429, text="<html><h1 class=title>Security Check</h1></html>", headers={"content-type": "text/html"})
+        if request.method == "POST":
+            return httpx.Response(200, json={"total": 4, "facets": facets, "jobPostings": postings})
+        if request.url.path.endswith("Full-Stack-Developer_JR-1"):
+            return httpx.Response(200, json=detail)
+        return httpx.Response(404, json={})
+    return httpx.Client(transport=httpx.MockTransport(handler))
+
+
+class Barclays(sources.Workday):
+    companies = {"barclays.wd3.myworkdayjobs.com/External_Career_Site_Barclays": "Barclays"}
+    queries = ("developer",)
+    delay = 0
+
+
+def test_workday_search_finds_india_engineering_roles_and_caches_details(tmp_path):
+    import json as _json
+
+    calls = []
+    got = Barclays(workday_client(calls=calls), tmp_path).fetch()
+    assert [(p.title, p.company, p.source_id) for p in got] == [("Full Stack Developer", "Barclays", "barclays:JR-1")]
+    assert got[0].location == "Pune Gera Commerzone SEZ" and got[0].posted_at.date() == date(2026, 11, 29)
+    assert got[0].url.endswith("/job/Pune/Full-Stack-Developer_JR-1") and "React" in got[0].description
+    # The India filter is found by its label inside the nested group and sent with the search.
+    assert any(b'"locationCountry":["IN1"]' in body.replace(b" ", b"") for m, path, body in calls if m == "POST")
+    # The VP title, the 30+ day old job and the operations role are never downloaded.
+    assert [path for m, path, body in calls if m == "GET"] == ["/wday/cxs/barclays/External_Career_Site_Barclays/job/Pune/Full-Stack-Developer_JR-1"]
+    assert "barclays.wd3.myworkdayjobs.com/job/Pune/Full-Stack-Developer_JR-1" in _json.loads((tmp_path / "workday_details.json").read_text())
+    calls.clear()
+    assert len(Barclays(workday_client(calls=calls), tmp_path).fetch()) == 1
+    assert not [c for c in calls if c[0] == "GET"]  # the second search reuses the cached description
+
+
+def test_workday_security_check_skips_the_site():
+    src = Barclays(workday_client(blocked=True))
+    assert src.fetch() == []
+    assert src.failed == ["barclays.wd3.myworkdayjobs.com/External_Career_Site_Barclays: Workday asked for a security check; skipped this time"]
+
+
+def test_workday_links_are_checked_and_fetched():
+    from jobhunt.verify import ats_ref, check_posting
+
+    url = "https://barclays.wd3.myworkdayjobs.com/en-US/External_Career_Site_Barclays/job/Pune/Full-Stack-Developer_JR-1/apply/autofillWithResume"
+    assert ats_ref(url, "workday:barclays:JR-1") == ("workday", "barclays.wd3.myworkdayjobs.com|External_Career_Site_Barclays",
+                                                     "/job/Pune/Full-Stack-Developer_JR-1")
+    c = workday_client()
+    check = check_posting(c, url)
+    assert check.state == "Open" and check.posted == date(2026, 11, 29)
+    assert check_posting(c, url.replace("JR-1", "JR-9")).state == "Closed"
+    assert check_posting(workday_client(blocked=True), url).state == "Unknown"
+    job = fetch_job(url, client=c)
+    assert (job["company"], job["role"]) == ("Barclays", "Full Stack Developer") and "React" in job["jd"]
+
+
 GOOD = "<p>2-4 years of experience with Node.js, NestJS, TypeScript, PostgreSQL and Redis on AWS.</p>"
 
 

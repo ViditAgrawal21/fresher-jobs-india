@@ -134,6 +134,183 @@ class SmartRecruiters(_Parallel, SmartRecruitersSource):
     skip_levels = {"director", "executive"}
 
 
+# ---------- company careers sites on Workday ----------
+
+class WorkdayBlocked(Exception):
+    """Workday answered with its "Security Check" page instead of jobs."""
+
+
+_WD_TITLE = re.compile(r"engineer|developer|\bsde\b|programmer|full[- ]?stack|back[- ]?end|front[- ]?end|software|\bai\b|"
+                       r"\bml\b|machine learning|\bllm\b|genai|platform|devops|cloud|mobile|android|\bios\b|react|node|python|"
+                       r"java\b|typescript|web", re.I)
+_WD_CITY = re.compile(r"\b(pune|mumbai|bengaluru|bangalore)\b", re.I)
+
+
+def _wd_days(posted_on: str) -> int | None:
+    """Workday's "Posted Today" / "Posted Yesterday" / "Posted 3 Days Ago" / "Posted 30+ Days Ago"."""
+    t = (posted_on or "").lower()
+    if "today" in t:
+        return 0
+    if "yesterday" in t:
+        return 1
+    m = re.search(r"(\d+)(\+?)\s*days?", t)
+    return int(m[1]) + (1 if m[2] else 0) if m else None
+
+
+def _wd_india_facets(facets: list) -> dict[str, list[str]]:
+    """The search filters that mean "in India": the India country filter if the site has one, else
+    filters for Pune, Mumbai and Bengaluru. Facet names and ids differ from site to site, and some
+    sites nest them in groups, so they're found by their labels."""
+    country: dict[str, list[str]] = {}
+    cities: dict[str, list[str]] = {}
+
+    def walk(facet: dict) -> None:
+        param = facet.get("facetParameter") or ""
+        for v in facet.get("values") or []:
+            if v.get("values"):  # a nested group of filters
+                walk(v)
+                continue
+            label, fid = str(v.get("descriptor") or ""), v.get("id")
+            if not fid:
+                continue
+            if "country" in param.lower() and label.strip().lower() == "india":
+                country.setdefault(param, []).append(fid)
+            elif "location" in param.lower() and _WD_CITY.search(label):
+                cities.setdefault(param, []).append(fid)
+
+    for f in facets or []:
+        walk(f)
+    return country or cities
+
+
+class Workday(_Parallel, Source):
+    """Company careers sites on Workday (*.myworkdayjobs.com), through the same JSON search their
+    careers page uses: India openings for "software engineer" and "developer", newest first.
+    Descriptions are downloaded only for engineering titles posted in the last `max_age_days`,
+    and kept in a cache so the next search doesn't download them again.
+
+    Workday sometimes answers automated requests with a "Security Check" page (always from cloud
+    servers; rarely from a home connection). That site is then skipped for this search and listed
+    as skipped: it is never worked around."""
+
+    name = "workday"
+    workers = 6
+    delay = 0.7            # between requests to the same site
+    companies: dict[str, str] = {}   # "tenant.wdN.myworkdayjobs.com/Site" -> company name
+    queries = ("software engineer", "developer")
+    max_pages = 4          # of 20 postings, per query
+    max_details = 40       # descriptions downloaded per site per search
+    max_age_days = 30
+    cache_days = 14
+
+    def __init__(self, client: httpx.Client, cache_dir: Path | None = None):
+        super().__init__(client)
+        self.cache_path = cache_dir / "workday_details.json" if cache_dir else None
+        self._cache: dict = {}
+        if self.cache_path and self.cache_path.exists():
+            try:
+                self._cache = json.loads(self.cache_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                self._cache = {}
+
+    def fetch(self) -> list[RawPost]:
+        posts = super().fetch()
+        if self.cache_path:
+            cutoff = time.time() - self.cache_days * 86400
+            keep = {k: v for k, v in self._cache.items() if v.get("t", 0) >= cutoff}
+            self.cache_path.parent.mkdir(parents=True, exist_ok=True)
+            self.cache_path.write_text(json.dumps(keep), encoding="utf-8")
+        return posts
+
+    def _call(self, state: dict, method: str, url: str, body: dict | None = None) -> dict:
+        wait = self.delay - (time.monotonic() - state.get("last", 0.0))
+        if wait > 0:
+            time.sleep(wait)
+        state["last"] = time.monotonic()
+        headers = {"Accept": "application/json", "Content-Type": "application/json", "Accept-Language": "en-US"}
+        for attempt in range(3):
+            r = self.client.request(method, url, json=body, headers=headers,
+                                    timeout=httpx.Timeout(self.read_timeout, connect=10.0))
+            if r.status_code >= 500 and attempt < 2:
+                time.sleep(2 * (attempt + 1))
+                continue
+            break
+        if r.status_code in (403, 429) or "json" not in r.headers.get("content-type", ""):
+            raise WorkdayBlocked("security check")
+        r.raise_for_status()
+        return r.json()
+
+    def fetch_company(self, slug: str, company: str) -> list[RawPost]:
+        from datetime import timedelta
+
+        host, site = slug.split("/", 1)
+        tenant = host.split(".")[0]
+        base = f"https://{host}/wday/cxs/{tenant}/{site}"
+        state: dict = {}
+        try:
+            listing: dict[str, dict] = {}
+            for q in self.queries:
+                first = self._call(state, "POST", f"{base}/jobs", {"appliedFacets": {}, "limit": 20, "offset": 0, "searchText": q})
+                facets = _wd_india_facets(first.get("facets") or [])
+                for page in range(self.max_pages):
+                    data = first if (page == 0 and not facets) else self._call(
+                        state, "POST", f"{base}/jobs", {"appliedFacets": facets, "limit": 20, "offset": page * 20, "searchText": q})
+                    jobs = data.get("jobPostings") or []
+                    for j in jobs:
+                        if j.get("externalPath"):
+                            listing.setdefault(j["externalPath"], {**j, "_india": bool(facets)})
+                    old = [d for d in (_wd_days(j.get("postedOn", "")) for j in jobs) if d is not None]
+                    if len(jobs) < 20 or (old and min(old) > self.max_age_days):
+                        break
+        except WorkdayBlocked:
+            self.failed.append(f"{slug}: Workday asked for a security check; skipped this time")
+            return []
+
+        out, downloaded = [], 0
+        today = datetime.now(timezone.utc)
+        for path, j in listing.items():
+            title, where = j.get("title") or "", j.get("locationsText") or ""
+            days = _wd_days(j.get("postedOn", ""))
+            if days is not None and days > self.max_age_days:
+                continue
+            if not _WD_TITLE.search(title) or looks_senior(title):
+                continue
+            # With the India filter every result is in India; without one, "2 Locations" needs the details.
+            if not j["_india"] and not (is_india(where) or _REMOTE.search(where) or "location" in where.lower()):
+                continue
+            key = f"{host}{path}"
+            info = (self._cache.get(key) or {}).get("info")
+            if info is None:
+                if downloaded >= self.max_details:
+                    continue
+                try:
+                    info = (self._call(state, "GET", f"{base}{path}") or {}).get("jobPostingInfo") or {}
+                except WorkdayBlocked:
+                    self.failed.append(f"{slug}: Workday asked for a security check; skipped this time")
+                    break
+                except httpx.HTTPError:
+                    continue
+                downloaded += 1
+                self._cache[key] = {"t": time.time(), "info": {k: info.get(k) for k in (
+                    "title", "jobDescription", "location", "additionalLocations", "startDate", "externalUrl",
+                    "jobReqId", "remoteType", "timeType")}}
+            places = [info.get("location") or where] + list(info.get("additionalLocations") or [])
+            location = ", ".join(p for p in places if p)
+            if j["_india"] and not is_india(location):
+                location += ", India"
+            if info.get("remoteType"):
+                location += f" · {info['remoteType']}"
+            if not _keep(title, location):
+                continue
+            posted = _ts(info.get("startDate")) if info.get("startDate") else (
+                today - timedelta(days=days) if days is not None else None)
+            req = info.get("jobReqId") or (j.get("bulletFields") or [path.rsplit("_", 1)[-1]])[0]
+            out.append(RawPost(source=self.name, source_id=f"{tenant}:{req}", title=info.get("title") or title,
+                               url=info.get("externalUrl") or f"https://{host}/en-US/{site}{path}", company=company,
+                               location=location, description=info.get("jobDescription") or "", posted_at=posted))
+        return out
+
+
 # ---------- remote job boards ----------
 
 class _RemoteBoard(Source):

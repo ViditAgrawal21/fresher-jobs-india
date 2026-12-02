@@ -102,6 +102,23 @@ def fetch_job(url: str, lead_key: str = "", client: httpx.Client | None = None) 
             loc = " · ".join(x for x in (j.get("PrimaryLocation") or "", j.get("WorkplaceType") or "") if x)
             return {"company": "", "role": j.get("Title", ""), "location": loc, "jd": jd,
                     "posted": _date(j.get("ExternalPostedStartDate")), "url": url}
+        if ats == "workday":
+            from jobhunt.verify import workday_info
+
+            try:
+                data = workday_info(client, board, job)
+            except PermissionError:
+                raise FetchError("Workday asked for a security check. Open the job in your browser, copy the "
+                                 "description and paste it in.") from None
+            if data is None:
+                raise FetchError("That job is no longer on the company's careers site.")
+            j = data["jobPostingInfo"]
+            loc = ", ".join(x for x in [j.get("location") or ""] + list(j.get("additionalLocations") or []) if x)
+            if j.get("remoteType"):
+                loc += f" · {j['remoteType']}"
+            company = (data.get("hiringOrganization") or {}).get("name") or board.split(".")[0].title()
+            return {"company": company, "role": j.get("title", ""), "location": loc,
+                    "jd": html_to_text(j.get("jobDescription") or ""), "posted": _date(j.get("startDate")), "url": url}
     except httpx.HTTPError as exc:
         raise FetchError(f"Couldn't download the job ({type(exc).__name__}). Check the link, or paste the description.") from exc
     finally:

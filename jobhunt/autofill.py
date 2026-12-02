@@ -286,7 +286,25 @@ def answer_for(label: str, answers: dict) -> tuple[str | None, str]:
     return None, ""
 
 
-def apply_url(url: str, lead_keys: dict[str, str] | None = None) -> str:
+_SIGN_IN_HOSTS = ("accounts.google.com", "login.microsoftonline.com", "login.live.com", "appleid.apple.com",
+                  "github.com", "auth0.com", "okta.com")
+
+
+def adoptable(url: str) -> bool:
+    """A tab opened by a job's page that should be filled for that job: a web page that isn't a sign-in
+    window or a site autofill never fills (LinkedIn, Naukri)."""
+    u = urlparse(url or "")
+    host = u.netloc.lower()
+    if u.scheme not in ("http", "https") or u.path.lower().endswith(".pdf"):
+        return False
+    if any(host == h or host.endswith("." + h) for h in _SIGN_IN_HOSTS):
+        return False
+    from jobhunt.applylink import is_relay
+
+    return autofillable(url) and not is_relay(url)
+
+
+def apply_url(url: str, lead_keys: dict[str, str] | None = None, resolve_gh: bool = False) -> str:
     """The page with the application form for a posting URL."""
     u = urlparse(url)
     host, path = u.netloc.lower(), u.path.rstrip("/")
@@ -302,7 +320,10 @@ def apply_url(url: str, lead_keys: dict[str, str] | None = None) -> str:
         if key.startswith("greenhouse:"):
             _, slug, job_id = key.split(":", 2)
             return f"https://job-boards.greenhouse.io/embed/job_app?for={slug}&token={job_id}"
-        return url
+    if "gh_jid" in u.query and resolve_gh:
+        from jobhunt.applylink import greenhouse_embed
+
+        return greenhouse_embed(url) or url
     if host == "jobs.lever.co" and not path.endswith("/apply"):
         return f"https://jobs.lever.co{path}/apply"
     if host == "jobs.ashbyhq.com" and not path.endswith("/application"):
@@ -704,21 +725,33 @@ def plan(settings: JobhuntSettings, ids: list[str]) -> list[dict]:
         if resume and (resume.parent / "tailoring.json").exists():
             note = json.loads((resume.parent / "tailoring.json").read_text(encoding="utf-8")).get("recruiter_note", "")
         out.append({"id": app["id"], "company": app["company"], "role": app["role"] or "",
-                    "url": apply_url(str(app["url"]), lead_keys),
+                    "url": apply_url(str(app["url"]), lead_keys, resolve_gh=True),
                     "resume": resume if resume and resume.exists() else None, "note": note,
                     "source": app["source"] or ""})
     return out
 
 
+def job_answers(answers: dict, job: dict) -> dict:
+    """answers.yaml plus what differs per job: the cover note and where you heard about it."""
+    return dict(answers, cover_note=job["note"],
+                how_did_you_hear=answers.get("how_did_you_hear") or
+                ("LinkedIn" if job["source"] == "LinkedIn" else "Company careers page"))
+
+
 def ready_ids(settings: JobhuntSettings, limit: int = 5, fresh_only: bool = False) -> list[str]:
     """Tailored-but-not-sent applications, best first (the order the dashboard board shows).
-    `limit` 0 means all of them; `fresh_only` keeps jobs posted in the last FRESH_JOB_DAYS."""
+    `limit` 0 means all of them; `fresh_only` keeps jobs posted in the last FRESH_JOB_DAYS.
+    Workday jobs are left out: each Workday site needs its own account, so open those one by one. So are
+    jobs whose only link is a remote job board's listing (see applylink.py)."""
+    from jobhunt.applylink import is_relay
     from jobhunt.dashboard import build_data
 
     data = build_data(settings)
     # Not advised against, not closed, not older than STALE_JOB_DAYS: fresh jobs first.
     ready = [a for a in data["apps"] if a["status"] in ("Lead", "Tailored") and a["flag"] < 9 and a["fresh"] != "old"
-             and a["posting"] != "Closed" and autofillable(a["url"]) and (not fresh_only or a["fresh"] == "fresh")]
+             and a["posting"] != "Closed" and autofillable(a["url"]) and "myworkdayjobs.com" not in str(a["url"])
+             and not is_relay(a["url"])
+             and (not fresh_only or a["fresh"] == "fresh")]
     ready.sort(key=lambda a: (a["rank"], -(a["fit"] or 0)))
     return [a["id"] for a in (ready[:limit] if limit else ready)]
 
@@ -761,6 +794,8 @@ def run(settings: JobhuntSettings, ids: list[str], session: Session | None = Non
             ctx.on("close", lambda *_: closed.update(yes=True))
             pending = list(jobs)
             waiting_since: dict[str, float] = {}
+            adopted: list = []
+            handed_off: set = set()  # tabs whose form opened in a new tab; that new tab is filled instead
 
             def open_next() -> None:
                 job = pending.pop(0)
@@ -772,17 +807,24 @@ def run(settings: JobhuntSettings, ids: list[str], session: Session | None = Non
                     if _closed(exc):
                         raise
                     log.warning("couldn't open %s: %s", job["url"], exc)
-                ans = dict(answers, cover_note=job["note"],
-                           how_did_you_hear=answers.get("how_did_you_hear") or
-                           ("LinkedIn" if job["source"] == "LinkedIn" else "Company careers page"))
+                ans = job_answers(answers, job)
                 tabs.append((page, job, ans, set(), TabState()))
                 session.jobs[job["id"]] = tabs[-1][4].status()
+                watch_popups(page, job, ans)
+
+            def watch_popups(page, job, ans) -> None:
+                """A button that opens the form in a new tab (a job board's Apply, a careers page's "Apply
+                now"): that tab is filled for the same job from then on."""
+                def adopt(new_page) -> None:
+                    new_page.set_default_timeout(ACTION_MS)
+                    adopted.append((new_page, page, job, ans))
+                page.on("popup", adopt)
 
             def busy() -> int:
                 """Forms still being worked on: not sent, not closed, not stuck waiting for you."""
                 now = time.time()
                 return sum(1 for pg, job, _, _, tab in tabs
-                           if not pg.is_closed() and job["id"] not in session.submitted
+                           if not pg.is_closed() and pg not in handed_off and job["id"] not in session.submitted
                            and now - waiting_since.get(job["id"], now) < stall_s)
 
             for job in jobs:
@@ -803,7 +845,7 @@ def run(settings: JobhuntSettings, ids: list[str], session: Session | None = Non
                 if not open_tabs and not pending:
                     break
                 for pg, job, ans, done, tab in open_tabs:
-                    if job["id"] in session.submitted:
+                    if job["id"] in session.submitted or pg in handed_off:
                         continue
                     try:
                         res = fill_page(pg, ans, job["resume"], done, bank=bank, company=job["company"],
@@ -826,6 +868,25 @@ def run(settings: JobhuntSettings, ids: list[str], session: Session | None = Non
                         if _closed(exc) and closed["yes"]:
                             break
                         log.debug("tab %s: %s", job["id"], exc)
+                while adopted:
+                    new_page, opener, job, ans = adopted.pop(0)
+                    try:
+                        new_page.wait_for_load_state("domcontentloaded", timeout=15000)
+                    except Exception as exc:
+                        log.debug("new tab for %s: %s", job["id"], exc)
+                        continue
+                    if not adoptable(new_page.url):
+                        continue  # a sign-in window, LinkedIn, a PDF...: left to you
+                    try:
+                        form = apply_url(new_page.url, resolve_gh=True)
+                        if form != new_page.url:
+                            new_page.goto(form, wait_until="domcontentloaded", timeout=45000)
+                    except Exception as exc:
+                        log.debug("new tab for %s: %s", job["id"], exc)
+                    handed_off.add(opener)
+                    tabs.append((new_page, job, ans, set(), TabState(note="Opened from the job's page; filling it…")))
+                    session.jobs[job["id"]] = tabs[-1][4].status()
+                    watch_popups(new_page, job, ans)
                 bank.save()
                 session.questions_waiting = sum(1 for q in bank.unanswered() if q.get("required"))
                 while pending and busy() < batch and not closed["yes"]:

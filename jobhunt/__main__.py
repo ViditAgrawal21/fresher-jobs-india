@@ -340,6 +340,22 @@ def cmd_autofill(args, s) -> None:
     print(session.message)
 
 
+def cmd_survey(args, s) -> None:
+    from jobhunt import autofill
+    from jobhunt.survey import survey
+
+    autofill.load_answers(s)
+    print(f"Opening {args.id.upper()}: it fills what it can and never clicks Submit or Next. Click Next yourself to "
+          "see the following pages; close the window when you're done.")
+    try:
+        got = survey(s, args.id, headless=args.headless, minutes=args.minutes,
+                     on_submitted=lambda app_id: autofill.mark_submitted(s, app_id))
+    except ValueError as exc:
+        _fail(str(exc))
+    print(f"{got['outcome']}. Report: {got['report']}")
+    print("Paste form_report.md into the chat (it shows only the length of what was typed, no contact details).")
+
+
 def cmd_export_bundle(args, s) -> None:
     from jobhunt.bundle import export_bundle
 
@@ -549,12 +565,18 @@ def main(argv: list[str] | None = None) -> None:
                    help="submit each form for you once every required question is answered (questions.yaml)")
     a.add_argument("--headless", action="store_true", help=argparse.SUPPRESS)
 
+    a = sub.add_parser("survey", help="open one application's form, fill it without submitting, and report every "
+                                      "question on it (form_report.md)")
+    a.add_argument("id", help="application ID, e.g. A063")
+    a.add_argument("--minutes", type=int, default=20, help="close the browser after this long")
+    a.add_argument("--headless", action="store_true", help=argparse.SUPPRESS)
+
     args = p.parse_args(argv)
     s = get_settings()
     {"init": cmd_init, "resume": cmd_resume, "apply": cmd_apply, "applied": cmd_applied, "status": cmd_status,
      "list": cmd_list, "followups": cmd_followups, "sync-mail": cmd_sync_mail, "discover": cmd_discover,
      "dashboard": cmd_dashboard, "import-status": cmd_import_status, "serve": cmd_serve, "verify": cmd_verify,
-     "autofill": cmd_autofill,
+     "autofill": cmd_autofill, "survey": cmd_survey,
      "export-bundle": cmd_export_bundle, "import-bundle": cmd_import_bundle, "questions": cmd_questions,
      "report": cmd_report, "prep": cmd_prep}[args.cmd](args, s)
 

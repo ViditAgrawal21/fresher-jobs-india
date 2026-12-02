@@ -1,6 +1,6 @@
 """Find openings that fit the profile: company job boards, remote job boards and Adzuna.
 
-Company ATS boards (Greenhouse, Lever, Ashby, SmartRecruiters; no key needed), the remote boards
+Company ATS boards (Greenhouse, Lever, Ashby, SmartRecruiters, Workday; no key needed), the remote boards
 in jobhunt/sources.py (Remotive, Jobicy, Remote OK, Himalayas), plus Adzuna when
 ADZUNA_APP_ID/KEY are set, with experienced-role queries instead of fresher ones. Locations are
 ranked by jobhunt/locations.py: remote in India, remote open to India, then hybrid and office
@@ -84,6 +84,35 @@ EXTRA_ASHBY.update({
     "broccoli": "Broccoli AI", "interview-kickstart": "Interview Kickstart", "granica": "Granica", "sardine": "Sardine",
     "neuralconcept": "Neural Concept", "Meraki-Labs": "Meraki Labs", "credo.ai": "Credo AI", "coderabbit": "CodeRabbit",
 })
+# Company careers sites on Workday, "host/site" from the address of their job pages
+# (https://<host>/en-US/<site>/job/...). Each was found through a live Pune, Mumbai or Bengaluru
+# engineering posting on 2 Dec 2026. Workday blocks cloud servers, so these are searched from your
+# own computer; a site that asks for a security check is skipped for that search.
+WORKDAY = {
+    "barclays.wd3.myworkdayjobs.com/External_Career_Site_Barclays": "Barclays",
+    "mastercard.wd1.myworkdayjobs.com/CorporateCareers": "Mastercard",
+    "nvidia.wd5.myworkdayjobs.com/NVIDIAExternalCareerSite": "NVIDIA",
+    "fiserv.wd5.myworkdayjobs.com/EXT": "Fiserv",
+    "qualys.wd5.myworkdayjobs.com/Careers": "Qualys",
+    "redhat.wd5.myworkdayjobs.com/jobs": "Red Hat",
+    "autodesk.wd1.myworkdayjobs.com/Ext": "Autodesk",
+    "veradigm.wd12.myworkdayjobs.com/VR": "Veradigm",
+    "comscore.wd5.myworkdayjobs.com/external": "Comscore",
+    "tsys.wd1.myworkdayjobs.com/TSYS": "Global Payments (TSYS)",
+    "kone.wd3.myworkdayjobs.com/Careers": "KONE",
+    "broadcom.wd1.myworkdayjobs.com/External_Career": "Broadcom",
+    "philips.wd3.myworkdayjobs.com/jobs-and-careers": "Philips",
+    "westernunion.wd5.myworkdayjobs.com/WesternUnionJobs": "Western Union",
+    "nasdaq.wd1.myworkdayjobs.com/Global_External_Site": "Nasdaq",
+    "walmart.wd504.myworkdayjobs.com/WalmartExternal": "Walmart Global Tech",
+    "salesforce.wd12.myworkdayjobs.com/External_Career_Site": "Salesforce",
+    "cisco.wd5.myworkdayjobs.com/Cisco_Careers": "Cisco",
+    "hpe.wd5.myworkdayjobs.com/jobsathpe": "HPE",
+    "finastra.wd3.myworkdayjobs.com/FINC": "Finastra",
+    "zeissgroup.wd3.myworkdayjobs.com/External": "ZEISS",
+    "gevernova.wd5.myworkdayjobs.com/Vernova_ExternalSite": "GE Vernova",
+    "lnw.wd5.myworkdayjobs.com/LightWonderExternalCareers": "Light & Wonder",
+}
 EXTRA_SMARTRECRUITERS.update({
     "PHONEPELIMITED": "PhonePe", "QADInc": "QAD", "unacademy": "Unacademy", "interviewbit": "Scaler",
     "mirantis": "Mirantis", "grab": "Grab",
@@ -112,6 +141,11 @@ EMPLOYEES = {
     "Adyen": 4000, "Coupa": 3000, "ConnectWise": 3000, "Grab": 10000, "DoorDash": 20000, "PhonePe": 5000,
     "Gen Digital": 3500, "Glean": 1000, "Kong": 600, "ClickHouse": 500, "Supabase": 150, "Together AI": 300,
     "Anyscale": 300, "Apollo.io": 900, "Conga": 1500, "QAD": 2000,
+    "Barclays": 90000, "Mastercard": 33000, "NVIDIA": 36000, "Fiserv": 38000, "Qualys": 2400, "Red Hat": 19000,
+    "Autodesk": 14000, "Veradigm": 2000, "Comscore": 1300, "Global Payments (TSYS)": 27000, "KONE": 60000,
+    "Broadcom": 37000, "Philips": 69000, "Western Union": 9000, "Nasdaq": 9000, "Walmart Global Tech": 2000000,
+    "Salesforce": 76000, "Cisco": 90000, "HPE": 61000, "Finastra": 7000, "ZEISS": 43000, "GE Vernova": 75000,
+    "Light & Wonder": 6500,
 }
 
 
@@ -140,7 +174,7 @@ _SCAM = re.compile(
     r"|no interview",
     re.I,
 )
-_EMPLOYER_SOURCES = {"greenhouse", "lever", "ashby", "smartrecruiters"}
+_EMPLOYER_SOURCES = {"greenhouse", "lever", "ashby", "smartrecruiters", "workday"}
 
 
 def looks_authentic(post, desc: str) -> bool:
@@ -233,7 +267,7 @@ def score_post(profile: Profile, post, *, max_years: int = 4, title_filter: str 
     }
 
 
-ALL_SOURCES = "greenhouse,lever,ashby,smartrecruiters,remotive,jobicy,remoteok,himalayas,weworkremotely,workingnomads,adzuna"
+ALL_SOURCES = "greenhouse,lever,ashby,smartrecruiters,workday,remotive,jobicy,remoteok,himalayas,weworkremotely,workingnomads,adzuna"
 
 
 def fetch_posts(sources: list[str], cache_dir: Path | None = None, progress=None) -> tuple[list, list[str]]:
@@ -257,7 +291,10 @@ def fetch_posts(sources: list[str], cache_dir: Path | None = None, progress=None
     class SmartRecruiters(js.SmartRecruiters):
         companies = {**js.SmartRecruiters.companies, **EXTRA_SMARTRECRUITERS}
 
-    classes = {"greenhouse": Greenhouse, "lever": Lever, "ashby": Ashby, "smartrecruiters": SmartRecruiters,
+    class Workday(js.Workday):
+        companies = WORKDAY
+
+    classes = {"greenhouse": Greenhouse, "lever": Lever, "ashby": Ashby, "smartrecruiters": SmartRecruiters, "workday": Workday,
                "remotive": js.Remotive, "jobicy": js.Jobicy, "remoteok": js.RemoteOK, "himalayas": js.Himalayas,
                "weworkremotely": js.WeWorkRemotely, "workingnomads": js.WorkingNomads,
                "adzuna": DiscoverAdzuna}
@@ -270,7 +307,7 @@ def fetch_posts(sources: list[str], cache_dir: Path | None = None, progress=None
             if cls is None:
                 errors.append(f"unknown source {name}")
                 continue
-            src = cls(client, cache_dir) if issubclass(cls, js._RemoteBoard) else cls(client)
+            src = cls(client, cache_dir) if issubclass(cls, (js._RemoteBoard, js.Workday)) else cls(client)
             if not src.enabled:
                 errors.append(f"{name}: skipped (no API key in .env)")
                 continue
@@ -335,6 +372,7 @@ def lead_description(leads_dir: Path, key: str) -> str:
 
 SOURCE_LABELS = {"greenhouse": "company boards on Greenhouse", "lever": "company boards on Lever",
                  "ashby": "company boards on Ashby", "smartrecruiters": "company boards on SmartRecruiters",
+                 "workday": "company careers sites on Workday",
                  "remotive": "Remotive (remote jobs)", "jobicy": "Jobicy (remote jobs)", "remoteok": "Remote OK",
                  "himalayas": "Himalayas (remote jobs)", "weworkremotely": "We Work Remotely",
                  "workingnomads": "Working Nomads", "adzuna": "Adzuna (India job ads)"}
@@ -364,6 +402,14 @@ def run_discover(settings, *, sources: str = ALL_SOURCES, cached: bool = False, 
                     title_filter=title_filter, min_employees=min_employees, max_employees=max_employees,
                     max_age_days=max_age, cities=settings.preferred_cities, remote_abroad=settings.remote_abroad,
                     other_cities=wider)
+    # Jobs found on remote job boards: use the company's own posting where it exists (the boards hide
+    # the company's link behind their sign-up, so a board link can't be applied to automatically).
+    from jobhunt.applylink import direct_links
+
+    try:
+        direct_links(rows[:limit])
+    except Exception as exc:  # the search's results matter more than this
+        errors.append(f"company links for job-board matches: {type(exc).__name__}")
     with lock or nullcontext():
         t = Tracker(settings.tracker_path)
         added = t.add_leads(rows[:limit])
