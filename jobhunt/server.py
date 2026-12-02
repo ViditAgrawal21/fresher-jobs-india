@@ -174,6 +174,20 @@ def create_app(settings: JobhuntSettings, *, runner=None, port: int = DEFAULT_PO
             start_prep(m.id.upper())
         return {"ok": True, "changed": changed}
 
+    @app.post("/api/sent/{app_id}")
+    def api_sent(app_id: str):
+        """You checked that an application marked "not confirmed" really went in."""
+        with lock:
+            t = Tracker(settings.tracker_path)
+            if t.find(app_id) is None:
+                raise HTTPException(404, f"No application {app_id}")
+            t.append_note(app_id.upper(), f"[{date.today():%d %b}] you: confirmed it was sent")
+            try:
+                t.save()
+            except RuntimeError as exc:
+                raise HTTPException(423, str(exc)) from exc
+        return {"ok": True}
+
     def start_check() -> verify.VerifyJob:
         if vjob["thread"] is not None and vjob["thread"].is_alive():
             return vjob["job"]

@@ -8,6 +8,7 @@ tailored resume, report and job description work as plain relative links.
 from __future__ import annotations
 
 import json
+import re
 from datetime import date, datetime
 from pathlib import Path
 
@@ -69,6 +70,63 @@ def _where_rank(label: str) -> int:
     return 3
 
 
+_SENT_STATUSES = {"Applied", "Acknowledged", "Viewed", "Replied", "Assessment", "Interviewing", "Offer", "Accepted",
+                  "Rejected", "Ghosted"}
+_NOTE_LINE = re.compile(r"^\[(\d{1,2} \w{3})\] (.*)$")
+
+
+def submission_proof(app: dict, emails: list[dict]) -> tuple[str, str]:
+    """How we know an application was really sent: ("email" | "you" | "page" | "unconfirmed", why).
+
+    email: an email about it shows it went in (a confirmation, a reply, a test, a rejection).
+    you: you said so (Mark submitted, Move to, the `applied` command, or typed into tracker.xlsx).
+    page: autofill saw the form replaced by a thank-you page, but no email has come yet.
+    unconfirmed: the only evidence is something that doesn't prove it: a "finish your application"
+    email, or a thank-you page seen before 2 Dec 2026, when that check also took "thank you for your
+    interest" and "your application is incomplete" for a confirmation."""
+    from jobhunt.autofill import PAGE_PROOF
+    from jobhunt.mailsync import proves_sent
+
+    if app.get("status") not in _SENT_STATUSES:
+        return "", ""
+    unsent = None
+    for m in sorted(emails, key=lambda m: str(m.get("received") or "")):
+        subject, signal = str(m.get("subject") or ""), str(m.get("signal") or "")
+        when = m["received"].strftime("%d %b") if hasattr(m.get("received"), "strftime") else ""
+        if proves_sent(subject, signal):
+            return "email", f"{signal} email {when}: {subject[:90]}".replace("  ", " ")
+        if signal == "Not sent" or (signal == "Acknowledged" and not proves_sent(subject, signal)):
+            unsent = f"the email {when} says it wasn't finished or isn't a confirmation: {subject[:90]}"
+    if app.get("status") not in ("Applied", "Acknowledged"):
+        return "you", "you moved it past Submitted"
+    notes = [(_NOTE_LINE.match(line.strip()) or [None, "", line.strip()]) for line in str(app.get("notes") or "").splitlines()]
+    page = old_page = mine = added = None
+    for n in notes:
+        day, text = n[1], n[2]
+        if text.startswith("added from email:"):
+            added = text.partition(":")[2].strip()
+        elif text.startswith(PAGE_PROOF):
+            page = day
+        elif "confirmation page seen during autofill" in text:
+            old_page = day
+        elif re.match(r"(dashboard|you|cli)\b.*(-> (Applied|Acknowledged)|confirmed it was sent|marked it)", text):
+            mine = day
+    if mine:
+        return "you", f"you marked it sent on {mine}"
+    if added is not None:
+        if proves_sent(added, "Acknowledged"):
+            return "email", f"added from a confirmation email: {added[:90]}"
+        return "unconfirmed", f"added from an email that doesn't confirm it was sent: {added[:90]}"
+    if unsent:
+        return "unconfirmed", unsent
+    if page:
+        return "page", f"autofill saw the thank-you page on {page}; no confirmation email yet"
+    if old_page:
+        return "unconfirmed", (f"autofill marked it sent on {old_page} using its old thank-you check, which had false "
+                               "alarms; no confirmation email since")
+    return "you", "set in tracker.xlsx"
+
+
 def build_data(settings: JobhuntSettings, today: date | None = None) -> dict:
     today = today or date.today()
     profile = load_profile(settings.profile_path)
@@ -85,8 +143,13 @@ def build_data(settings: JobhuntSettings, today: date | None = None) -> dict:
         if lead["url"] and lead["posted"]:
             lead_posted[str(lead["url"])] = lead["posted"]
 
+    emails: dict[str, list[dict]] = {}
+    for m in tracker.email_log():
+        if m.get("app_id"):
+            emails.setdefault(str(m["app_id"]).upper(), []).append(m)
     apps = []
     for a in tracker.applications():
+        proof, proof_note = submission_proof(a.values, emails.get(str(a["id"]).upper(), []))
         folder = (data_dir / str(a["resume"])).parent if a["resume"] else None
         jd_path = folder / "job_description.txt" if folder else None
         if jd_path and jd_path.exists():
@@ -137,6 +200,7 @@ def build_data(settings: JobhuntSettings, today: date | None = None) -> dict:
             "resume": str(a["resume"]).replace("\\", "/") if a["resume"] and (data_dir / str(a["resume"])).exists() else None,
             "prep": f"prep/{a['id']}" if prep_path(settings, a.values) else None,
             "report": rel("report.md"), "jd": rel("job_description.txt"),
+            "proof": proof, "proof_note": proof_note,
         })
 
     applied_urls = {a["url"] for a in apps if a["url"]}

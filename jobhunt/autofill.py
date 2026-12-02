@@ -126,11 +126,26 @@ RULES: list[tuple[str, str | None]] = [
 ]
 _RULES = [(re.compile(p, re.I), k) for p, k in RULES]
 
+# A page that says the application went in. "Thank you for your interest" doesn't count: job pages and
+# forms say it before you've sent anything.
 CONFIRMATION = re.compile(
-    r"thank(s| you) for (applying|your application|your interest)|application (has been |was )?(submitted|received)"
-    r"|we('ve| have) received your application|your application is (complete|in)",
+    r"thank(s| you) for (applying|your application|submitting)|application (has been |was )?(successfully )?(submitted|received)"
+    r"|we('ve| have) (successfully )?received your application|your application (is complete|has been sent|was sent)"
+    r"|successfully (applied|submitted)",
     re.I,
 )
+# ...unless the same page says it isn't finished.
+NOT_DONE = re.compile(r"not (yet )?(been )?submitted|\bincomplete\b|\bdraft\b|before you submit"
+                      r"|(complete|finish|continue|review) your application", re.I)
+# Visible Submit-like buttons and empty text boxes: a thank-you page has neither.
+_FORM_LEFT_JS = """() => {
+  const vis = e => !!e && (e.checkVisibility ? e.checkVisibility({ visibilityProperty: true }) : !!(e.offsetWidth || e.offsetHeight));
+  const buttons = [...document.querySelectorAll('button, input[type=submit], [role=button]')].filter(vis)
+    .map(b => (b.innerText || b.value || '').replace(/\\s+/g, ' ').trim()).filter(Boolean).slice(0, 40);
+  const fields = [...document.querySelectorAll('input:not([type=hidden]):not([type=checkbox]):not([type=radio]), textarea, select')]
+    .filter(e => vis(e) && e.type !== 'search' && e.type !== 'submit' && e.type !== 'button').length;
+  return { buttons, fields };
+}"""
 
 # Collects every form field with the text a person would read as its label, and for radio
 # buttons and checkboxes, the question they answer.
@@ -674,10 +689,18 @@ def missing_required(page) -> list[str]:
 
 
 def is_confirmation(page) -> bool:
+    """The page says the application was sent, doesn't say it's unfinished, and the form is gone (no
+    Submit button, hardly any boxes to type in)."""
+    from jobhunt.autoapply import SUBMIT_TEXT
+
     try:
-        return bool(CONFIRMATION.search(page.inner_text("body", timeout=2000)[:5000]))
+        text = page.inner_text("body", timeout=2000)[:5000]
+        if not CONFIRMATION.search(text) or NOT_DONE.search(text):
+            return False
+        left = page.evaluate(_FORM_LEFT_JS)
     except Exception:
         return False
+    return not any(SUBMIT_TEXT.match(b) for b in left["buttons"]) and left["fields"] < 3
 
 
 @dataclass
@@ -915,6 +938,9 @@ def run(settings: JobhuntSettings, ids: list[str], session: Session | None = Non
     return session
 
 
+PAGE_PROOF = "submitted: the form was replaced by a thank-you page (autofill)"
+
+
 def mark_submitted(settings: JobhuntSettings, app_id: str) -> None:
     tracker = Tracker(settings.tracker_path)
     app = tracker.find(app_id)
@@ -924,5 +950,5 @@ def mark_submitted(settings: JobhuntSettings, app_id: str) -> None:
     if not app["date_applied"]:
         values["date_applied"] = date.today()
     tracker.update(app_id, **values)
-    tracker.append_note(app_id, f"[{date.today():%d %b}] submitted (confirmation page seen during autofill)")
+    tracker.append_note(app_id, f"[{date.today():%d %b}] {PAGE_PROOF}")
     tracker.save()

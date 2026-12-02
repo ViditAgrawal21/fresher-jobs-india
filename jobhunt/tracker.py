@@ -43,7 +43,7 @@ SENT = [s for s in STATUSES if s not in ("Lead", "Tailored")]
 TRACK_LABELS = ["Backend", "Full Stack", "AI Engineer", "Mobile", "Founding", "Other"]
 SOURCES = ["Naukri", "LinkedIn", "Company site", "Referral", "Instahyre", "Wellfound", "Cutshort", "Hirist",
            "Foundit", "YC Work at a Startup", "Email / cold", "Discover feed", "Other"]
-SIGNALS = ["Acknowledged", "Viewed", "Assessment", "Interview", "Offer", "Rejected", "Other"]
+SIGNALS = ["Acknowledged", "Viewed", "Assessment", "Interview", "Offer", "Rejected", "Interest", "Not sent", "Other"]
 LEAD_DECISIONS = ["New", "Apply", "Applied", "Skip"]
 
 # (header, width, key). `key` is how code refers to the column.
@@ -569,13 +569,23 @@ class Tracker:
         values: dict = {"status": status}
         if status not in ("Lead", "Tailored", "Withdrawn") and not app["date_applied"]:
             values["date_applied"] = day
+        unsent = status in ("Lead", "Tailored") and bool(app["date_applied"])  # back to Ready: it was never sent
         if status in ("Replied", "Assessment", "Interviewing", "Offer", "Accepted", "Rejected"):
             values["email_received"] = "Yes"
-        if app["status"] == status and all(app[k] == v for k, v in values.items() if k != "status"):
+        if app["status"] == status and not unsent and all(app[k] == v for k, v in values.items() if k != "status"):
             return False
         self.update(app["id"], **values)
+        if unsent:
+            self.clear(app["id"], "date_applied", "applied_with")
         self.append_note(app["id"], f"[{day:%d %b}] {via}: {app['status']} -> {status}" + (f" ({note})" if note else ""))
         return True
+
+    def clear(self, app_id: str, *keys: str) -> None:
+        """Empty these cells (update() leaves a cell alone when given None)."""
+        app = self.find(app_id)
+        for key in keys:
+            if key in self.col and key not in FORMULA_KEYS:
+                self.apps.cell(row=app.row, column=self.col[key]).value = None
 
     def append_note(self, app_id: str, note: str) -> None:
         app = self.find(app_id)
@@ -587,7 +597,7 @@ class Tracker:
             raise KeyError(f"unknown or formula column {key!r}")
         if isinstance(v, datetime):
             v = v.date()
-        c = self.apps.cell(row=r, column=self.col[key], value=v)
+        c = self.apps.cell(row=r, column=self.col[key], value=v)  # None leaves the cell as it is: see clear()
         c.font = BODY_FONT
         if key in DATE_KEYS:
             c.number_format = DATE_FMT
@@ -645,6 +655,11 @@ class Tracker:
         self.leads.cell(row=row, column=LCOL["decision"], value=decision).font = BODY_FONT
 
     # --- email log ---
+    def email_log(self) -> list[dict]:
+        keys = [key for _, _, key in MAIL_COLUMNS]
+        return [dict(zip(keys, row)) for row in self.mail.iter_rows(min_row=2, max_col=len(keys), values_only=True)
+                if any(v is not None for v in row)]
+
     def log_email(self, **values) -> None:
         r = self.mail.max_row + 1
         for i, (_, _, key) in enumerate(MAIL_COLUMNS, start=1):

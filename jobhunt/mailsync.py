@@ -65,6 +65,30 @@ _PATTERNS: list[tuple[str, re.Pattern]] = [
                                 r"|your application (?:was )?sent to|successfully applied|application confirmation", re.I)),
 ]
 
+# An application you started but never sent ("complete your application", a draft reminder): it proves
+# nothing was submitted. Checked in the subject and opening lines only.
+_NOT_SENT = re.compile(
+    r"not (?:yet )?(?:been )?(?:submitted|completed|finished)|\bincomplete\b|\bin draft\b|application draft|draft reminder"
+    r"|(?:complete|finish|continue|resume) (?:your|the) application|started (?:an|your) application|unfinished application"
+    r"|(?:haven'?t|have not|did not|didn'?t) (?:yet )?(?:complete|completed|finish|finished|submit|submitted)",
+    re.I,
+)
+# Job alerts and recommendations ("Jobs similar to...", "Acme is hiring"): never about an application of yours.
+_DIGEST = re.compile(
+    r"jobs? similar|similar jobs|recommended (?:jobs|for you)|jobs? (?:for you|you (?:may|might)|based on|matching)"
+    r"|\b(?:is|are) (?:actively )?hiring\b|job alert|\bnew jobs?\b|\d+\+? (?:new )?jobs\b|early applicant|apply now"
+    r"|easy apply",
+    re.I,
+)
+# What actually shows an application went in. "Thank you for your interest" alone does not: companies
+# say it in newsletters, job alerts and "finish your application" reminders.
+_SENT = re.compile(
+    r"(?:received|receiving|reviewing) your application|thank(?:s| you) for (?:applying|your application|submitting)"
+    r"|application (?:has been |was )?(?:successfully )?(?:received|submitted)|your application (?:was )?sent to"
+    r"|successfully (?:applied|submitted)|application confirmation|you(?:'ve| have)? applied (?:to|for|at)",
+    re.I,
+)
+
 # Senders that are about hiring even when the email has no clear signal phrase:
 # ATS platforms and HR/talent mailboxes. Job portals (LinkedIn, Naukri...) also send
 # promos and feed notifications, so they only count when a signal phrase matched.
@@ -186,11 +210,32 @@ def match_application(mail: MailItem, apps: list, domains: dict | None = None) -
 
 
 def classify(mail: MailItem) -> str | None:
+    """The first signal phrase found, with two corrections for emails that look like an acknowledgement
+    but aren't one: "Not sent" (an application you started and didn't finish) and "Interest" (only
+    "thank you for your interest", no word that anything was received). Neither changes a status."""
     text = f"{mail.subject}\n{mail.body[:3000]}"
+    head = f"{mail.subject}\n{mail.body[:500]}"
     for signal, rx in _PATTERNS:
         if rx.search(text):
+            if signal in ("Acknowledged", "Viewed", "Rejected") and _NOT_SENT.search(head):
+                return "Not sent"
+            if signal in ("Acknowledged", "Viewed") and _DIGEST.search(mail.subject):
+                return None  # a job alert
+            if signal == "Acknowledged" and not _SENT.search(text):
+                return "Interest"
             return signal
-    return None
+    return "Not sent" if _NOT_SENT.search(head) else None
+
+
+def proves_sent(subject: str, signal: str) -> bool:
+    """Whether a logged email (only its subject is kept) shows the application was really sent. For
+    emails classified before 2 Dec 2026, when "thank you for your interest" and draft reminders still
+    counted as acknowledgements."""
+    if signal not in ("Acknowledged", "Viewed", "Assessment", "Interview", "Offer", "Rejected"):
+        return False
+    if _NOT_SENT.search(subject or "") or _DIGEST.search(subject or ""):
+        return False
+    return True
 
 
 def is_recruiting_sender(mail: MailItem) -> bool:

@@ -138,6 +138,7 @@ def cmd_applied(args, s) -> None:
         values["source"] = args.source
     try:
         t.update(args.id, **values)
+        t.append_note(args.id, f"[{date.today():%d %b}] you: marked it sent (applied command)")
     except KeyError as exc:
         _fail(str(exc))
     t.save()

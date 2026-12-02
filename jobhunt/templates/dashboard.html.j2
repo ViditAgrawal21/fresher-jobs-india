@@ -98,6 +98,9 @@
   .col h3 .n { color: var(--ink-2); font-variant-numeric: tabular-nums; }
   .card-app { background: var(--surface); border: 1px solid var(--ring); border-radius: 8px; padding: 8px 10px; margin-bottom: 8px; }
   .card-app .co { font-weight: 600; font-size: 13px; }
+  .card-app .why { color: var(--ink-2); font-size: 12px; line-height: 1.35; margin-top: 4px; }
+  .card-app.unsure { border-color: var(--crit); }
+  .col h3 .unsure { color: var(--crit); font-weight: 500; font-size: 12px; }
   .card-app .ro { color: var(--ink-2); font-size: 12px; line-height: 1.3; display: -webkit-box; -webkit-line-clamp: 2;
                   -webkit-box-orient: vertical; overflow: hidden; }
   .card-app .meta { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; font-size: 11.5px; color: var(--ink-2); margin-top: 6px; }
@@ -454,7 +457,9 @@
     const thisWeek = sent.filter(a => a.applied && a.applied >= mondayIso).length;
     const week = D.weeks.find(w => w.week === mondayIso);
     const tiles = [
-      ["Applications sent", sent.length, `${list.filter(a => a.status === "Tailored").length} tailored, not sent yet`],
+      ["Applications sent", sent.length, sent.some(a => a.proof === "unconfirmed")
+        ? `${sent.filter(a => a.proof === "unconfirmed").length} not confirmed: check them on the board`
+        : `${list.filter(a => a.status === "Tailored").length} tailored, not sent yet`],
       ["Responses", resp.length, `${pct(resp.length, sent.length)}% of sent`],
       ["Interview stage", inter.length, `${pct(inter.length, sent.length)}% of sent`],
       ["Offers", offers.length, offers.length ? "compare before you accept" : "target: 1 by 31 Mar"],
@@ -716,10 +721,15 @@
     const host = document.getElementById("board"); host.textContent = "";
     for (const [label, statuses] of STAGES) {
       const when = a => String(a.changed || a.applied || a.added || "");
+      const unsure = a => a.proof === "unconfirmed" ? 0 : 1;  // not-confirmed submissions first, so they get checked
       const items = list.filter(a => statuses.includes(a.status)).sort((x, y) =>
-        label === "Ready to apply" ? ((x.rank ?? x.flag ?? 0) - (y.rank ?? y.flag ?? 0)) || (y.fit ?? 0) - (x.fit ?? 0) : when(y).localeCompare(when(x)));
-      const col = node("div", { class: "col", role: "group", "aria-label": `${label}: ${items.length}` }, host);
-      const h = node("h3", {}, col); node("span", {}, h, label); node("span", { class: "n" }, h, String(items.length));
+        label === "Ready to apply" ? ((x.rank ?? x.flag ?? 0) - (y.rank ?? y.flag ?? 0)) || (y.fit ?? 0) - (x.fit ?? 0)
+          : (unsure(x) - unsure(y)) || when(y).localeCompare(when(x)));
+      const open = items.filter(a => a.proof === "unconfirmed").length;
+      const col = node("div", { class: "col", role: "group", "aria-label": `${label}: ${items.length}` + (open ? `, ${open} not confirmed` : "") }, host);
+      const h = node("h3", {}, col); node("span", {}, h, label);
+      if (open) node("span", { class: "unsure", title: "Nothing shows these were really sent: check each one" }, h, `${open} not confirmed`);
+      node("span", { class: "n" }, h, String(items.length));
       const limit = showAll.has(label) ? items.length : 6;
       items.slice(0, limit).forEach(a => card(col, a, label));
       if (items.length > limit) {
@@ -741,8 +751,10 @@
     if (a.posting_note && /^apply by/i.test(a.posting_note))
       node("span", { class: "pill warn", title: "The company's application deadline" }, host, a.posting_note.replace(/^apply/i, "Apply"));
   }
+  const PROOF = { email: ["pill good", "Confirmed by email"], page: ["pill", "Thank-you page seen"], you: ["pill", "You marked it"],
+    unconfirmed: ["pill crit", "Not confirmed"] };
   function card(col, a, label) {
-    const c = node("div", { class: "card-app" }, col);
+    const c = node("div", { class: "card-app" + (label === "Submitted" && a.proof === "unconfirmed" ? " unsure" : "") }, col);
     node("div", { class: "co" }, c, a.company);
     node("div", { class: "ro", title: a.role }, c, a.role);
     const m = node("div", { class: "meta" }, c);
@@ -757,12 +769,29 @@
     if (a.size && a.size !== "size unknown") node("span", { class: a.size === "500-1,000" ? "pill active" : "pill",
       title: a.employees ? `About ${a.employees.toLocaleString("en-IN")} employees (rough public estimate)` : "" },
       m, a.size === "500-1,000" ? "500–1,000 staff" : a.size);
+    if (label === "Submitted" && PROOF[a.proof]) {
+      node("span", { class: PROOF[a.proof][0], title: a.proof_note }, m, PROOF[a.proof][1]);
+      if (a.proof === "unconfirmed") node("div", { class: "why" }, c, a.proof_note.charAt(0).toUpperCase() + a.proof_note.slice(1) + ".");
+    }
     const acts = node("div", { class: "acts" }, c);
     const ready = label === "Ready to apply", auto = SERVER && ready && AUTO_OK(a.url);
+    if (SERVER && canWrite && label === "Submitted" && a.proof === "unconfirmed") {
+      const yes = node("button", { type: "button", title: "You checked (your email, the company's site): it was sent" }, acts, "I did send it");
+      yes.addEventListener("click", async () => {
+        try { await post(`/api/sent/${a.id}`, {}); await reload(); boardNote(`${a.company}: noted as sent.`); }
+        catch (e) { boardNote(`Not saved: ${e.message}`, true); }
+      });
+      const no = node("button", { type: "button", class: "go", title: "It never went in: back to Ready to apply" }, acts, "Not sent");
+      no.addEventListener("click", async () => {
+        try { await post("/api/status", { id: a.id, status: "Tailored", note: "not actually sent" }); await reload();
+              boardNote(`${a.company}: back in Ready to apply.`); }
+        catch (e) { boardNote(`Not saved: ${e.message}`, true); }
+      });
+    }
     if (a.url && /^https?:\/\//.test(a.url)) node("a", { href: a.url, target: "_blank", rel: "noopener" }, acts, ready && !auto ? "Apply" : "Posting");
     if (a.resume) node("a", { href: a.resume, target: "_blank", rel: "noopener" }, acts, "Resume");
     if (SERVER && a.prep) node("a", { href: a.prep, target: "_blank", rel: "noopener", title: "Likely questions, your best stories, topics to revise" }, acts, "Prep sheet");
-    else if (SERVER && isSent(a) && !["Rejected", "Ghosted", "Withdrawn"].includes(a.status)) {
+    else if (SERVER && isSent(a) && a.proof !== "unconfirmed" && !["Rejected", "Ghosted", "Withdrawn"].includes(a.status)) {
       const pb = node("button", { type: "button", title: "A one-page interview prep sheet from this job's JD and your profile" }, acts, "Make prep sheet");
       pb.addEventListener("click", async () => {
         pb.disabled = true; pb.textContent = "Writing…";
